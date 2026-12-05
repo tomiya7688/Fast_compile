@@ -152,6 +152,9 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_RETURN: return "RETURN";
     case FC_AST_IDENT: return "IDENT";
     case FC_AST_INT: return "INT";
+    case FC_AST_UNARY: return "UNARY";
+    case FC_AST_BINARY: return "BINARY";
+    case FC_AST_OPERATOR: return "OPERATOR";
     default: return "UNKNOWN";
     }
 }

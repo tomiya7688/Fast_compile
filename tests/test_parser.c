@@ -161,12 +161,101 @@ static int test_syntax_errors(void)
     CHECK(expect_error("fn f(a: int b: int) { }", "引数リストを閉じる ')' が必要です", 1, 13) == 0);
     /* 式として未対応の文（式文）は文として拒否する */
     CHECK(expect_error("fn main(void) { 1 + 2; }", "文として解釈できません", 1, 17) == 0);
-    /* 演算子式は後続のissueで扱うため、return の中では ; が無いと報告する */
-    CHECK(expect_error("fn main(void) { return 1 + 2; }", "';' が必要です", 1, 26) == 0);
+    /* 演算子式の後に ; が無ければ、} の位置で ; の欠落を報告する */
+    CHECK(expect_error("fn main(void) { return 1 + 2 }", "';' が必要です", 1, 30) == 0);
     /* 解釈できない字句は位置付きで報告する */
     CHECK(expect_error("@", "解釈できない字句です", 1, 1) == 0);
     /* 宣言以外で始まる入力は宣言が必要だと報告する */
     CHECK(expect_error("return 0;", "宣言（fn・const・var）が必要です", 1, 1) == 0);
+    return 0;
+}
+
+/* 確定済みの優先順位・左結合・括弧・単項がASTに正しく組み立つことを確認する */
+static int test_operator_precedence(void)
+{
+    /* 2 + 3 * 4 は 2 + (3 * 4) */
+    CHECK(expect_dump("const a = 2 + 3 * 4;",
+        "PROGRAM 1:1-1:21\n"
+        "  VAR_DECL 1:1-1:21\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:11-1:20\n"
+        "      INT 1:11-1:12\n"
+        "      OPERATOR 1:13-1:14\n"
+        "      BINARY 1:15-1:20\n"
+        "        INT 1:15-1:16\n"
+        "        OPERATOR 1:17-1:18\n"
+        "        INT 1:19-1:20\n") == 0);
+
+    /* 20 - 5 - 3 は左結合で (20 - 5) - 3 */
+    CHECK(expect_dump("const c = 20 - 5 - 3;",
+        "PROGRAM 1:1-1:22\n"
+        "  VAR_DECL 1:1-1:22\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:11-1:21\n"
+        "      BINARY 1:11-1:17\n"
+        "        INT 1:11-1:13\n"
+        "        OPERATOR 1:14-1:15\n"
+        "        INT 1:16-1:17\n"
+        "      OPERATOR 1:18-1:19\n"
+        "      INT 1:20-1:21\n") == 0);
+
+    /* 括弧は木に残らず、中の式が先に結合する */
+    CHECK(expect_dump("const p = (1 + 2) * 3;",
+        "PROGRAM 1:1-1:23\n"
+        "  VAR_DECL 1:1-1:23\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:12-1:22\n"
+        "      BINARY 1:12-1:17\n"
+        "        INT 1:12-1:13\n"
+        "        OPERATOR 1:14-1:15\n"
+        "        INT 1:16-1:17\n"
+        "      OPERATOR 1:19-1:20\n"
+        "      INT 1:21-1:22\n") == 0);
+
+    /* 単項は二項より強いので (-a) * b */
+    CHECK(expect_dump("const u = -a * b;",
+        "PROGRAM 1:1-1:18\n"
+        "  VAR_DECL 1:1-1:18\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:11-1:17\n"
+        "      UNARY 1:11-1:13\n"
+        "        OPERATOR 1:11-1:12\n"
+        "        IDENT 1:12-1:13\n"
+        "      OPERATOR 1:14-1:15\n"
+        "      IDENT 1:16-1:17\n") == 0);
+
+    /* a || b && c は a || (b && c) */
+    CHECK(expect_dump("fn f(void) { return a || b && c; }",
+        "PROGRAM 1:1-1:35\n"
+        "  FUNCTION 1:1-1:35\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:35\n"
+        "      RETURN 1:14-1:33\n"
+        "        BINARY 1:21-1:32\n"
+        "          IDENT 1:21-1:22\n"
+        "          OPERATOR 1:23-1:25\n"
+        "          BINARY 1:26-1:32\n"
+        "            IDENT 1:26-1:27\n"
+        "            OPERATOR 1:28-1:30\n"
+        "            IDENT 1:31-1:32\n") == 0);
+    return 0;
+}
+
+/* 未決定の演算子・比較と等価の混在・括弧の欠落・オペランドの欠落を位置付きで拒否することを確認する */
+static int test_operator_errors(void)
+{
+    /* ビット演算子・シフト演算子・~ は順位が未決定なので、使った位置で拒否する */
+    CHECK(expect_error("const n = 1 & 2;", "ビット演算子・シフト演算子は優先順位が未決定のため使えません", 1, 13) == 0);
+    CHECK(expect_error("const n = 1 << 2;", "ビット演算子・シフト演算子は優先順位が未決定のため使えません", 1, 13) == 0);
+    CHECK(expect_error("fn main(void) { return ~1; }", "ビット演算子・シフト演算子は優先順位が未決定のため使えません", 1, 24) == 0);
+    /* 比較と等価を括弧なしで混ぜた時は、混ざった演算子の位置で拒否する */
+    CHECK(expect_error("const n = 1 < 2 == 3;",
+        "比較演算子と等価演算子の順序は未決定のため、括弧で順序を示してください", 1, 17) == 0);
+    CHECK(expect_error("const n = 1 == 2 < 3;",
+        "比較演算子と等価演算子の順序は未決定のため、括弧で順序を示してください", 1, 18) == 0);
+    /* 閉じ括弧の欠落と、演算子の右側の欠落 */
+    CHECK(expect_error("const n = (1 + 2;", "括弧を閉じる ')' が必要です", 1, 17) == 0);
+    CHECK(expect_error("fn main(void) { return 1 +; }", "式が必要です", 1, 27) == 0);
     return 0;
 }
 
@@ -202,6 +291,12 @@ int main(void)
         return 1;
     }
     if (test_syntax_errors() != 0) {
+        return 1;
+    }
+    if (test_operator_precedence() != 0) {
+        return 1;
+    }
+    if (test_operator_errors() != 0) {
         return 1;
     }
     if (test_error_robustness() != 0) {

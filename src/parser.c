@@ -217,25 +217,96 @@ static FcAstNode *parse_identifier(Parser *p, const char *message)
     return new_node(p, FC_AST_IDENT, span);
 }
 
+/* 二項演算子の優先順位。数が大きいほど強く結びつく。0は二項演算子ではない */
+#define PREC_NONE 0
+#define PREC_OR 1
+#define PREC_AND 2
+#define PREC_COMPARE 3
+#define PREC_ADD 4
+#define PREC_MUL 5
+
 /*
 {
-  "責務": { "parse_expression": "式を読む。今回は識別子か整数リテラル1つだけを対象にする" },
+  "責務": { "binary_precedence": "二項演算子の優先順位を返す。確定していない演算子は0を返す" },
+  "処理": ["種類ごとに固定の順位を返す", "`& | ^ << >>` などは順位が未決定のため0"],
+  "引数": { "kind": "判定する字句の種類" },
+  "戻り値": [{ "int": "PREC_* の値。二項演算子でなければPREC_NONE" }],
+  "副作用": { "なし": "状態を変更しない" },
+  "補足": ["比較（< <= > >=）と等価（== !=）は同じ段に置くが、混ぜる場合は別途検査する"]
+}
+*/
+static int binary_precedence(FcTokenKind kind)
+{
+    switch (kind) {
+    case FC_TOKEN_OR_OR: return PREC_OR;
+    case FC_TOKEN_AND_AND: return PREC_AND;
+    case FC_TOKEN_LT:
+    case FC_TOKEN_LE:
+    case FC_TOKEN_GT:
+    case FC_TOKEN_GE:
+    case FC_TOKEN_EQ:
+    case FC_TOKEN_NE: return PREC_COMPARE;
+    case FC_TOKEN_PLUS:
+    case FC_TOKEN_MINUS: return PREC_ADD;
+    case FC_TOKEN_STAR:
+    case FC_TOKEN_SLASH:
+    case FC_TOKEN_PERCENT: return PREC_MUL;
+    default: return PREC_NONE;
+    }
+}
+
+/*
+{
+  "責務": { "is_undecided_operator": "優先順位が未決定で、まだ使えない演算子かを判定する" },
+  "処理": ["ビット演算子（& | ^）とシフト演算子（<< >>）なら1を返す", "それ以外は0"],
+  "引数": { "kind": "判定する字句の種類" },
+  "戻り値": [{ "int": "未決定の演算子なら1、そうでなければ0" }],
+  "副作用": { "なし": "状態を変更しない" },
+  "補足": ["`~` は単項演算子なので、単項の解析側で同じ診断を出す"]
+}
+*/
+static int is_undecided_operator(FcTokenKind kind)
+{
+    return kind == FC_TOKEN_AMP || kind == FC_TOKEN_PIPE || kind == FC_TOKEN_CARET
+        || kind == FC_TOKEN_SHL || kind == FC_TOKEN_SHR;
+}
+
+/* 未決定の演算子を使った時の説明文（ビット・シフトは順位を決めるまで拒否する） */
+#define UNDECIDED_OPERATOR_MESSAGE "ビット演算子・シフト演算子は優先順位が未決定のため使えません"
+
+/*
+{
+  "責務": { "parse_primary": "括弧・識別子・整数のいずれか1つを読む" },
   "処理": [
+    "`(` なら中の式を読み、`)` を確認して中の式のノードを返す（括弧はノードにしない）",
     "識別子ならIDENTノードを作る",
     "整数ならINTノードを作る",
     "それ以外は式が必要だと診断する"
   ],
   "引数": { "p": "解析状態" },
   "戻り値": [{ "FcAstNode *": "式のノード。失敗時はNULL" }],
-  "副作用": { "p": "式の字句を消費する。失敗時はfailedが1になる" },
-  "エラー": { "式の欠落": "識別子でも整数でもない字句が来た", "演算子式": "演算子は後続のissueで扱うため、ここでは未対応" },
-  "補足": ["`1 + 2` のような式は、`+` の位置で後続の `;` が無いエラーになる"]
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "式の欠落": "式の始まりになる字句がない", "`)` の欠落": "括弧の中の式の後に `)` が無い" },
+  "補足": ["括弧の範囲は中の式の範囲をそのまま使う"]
 }
 */
-static FcAstNode *parse_expression(Parser *p)
+static FcAstNode *parse_primary(Parser *p)
 {
     FcSpan span = p->current.span;
+    FcAstNode *inner;
 
+    if (p->current.kind == FC_TOKEN_LPAREN) {
+        advance(p);
+        inner = parse_expression(p);
+        if (inner == NULL) {
+            return NULL;
+        }
+        if (!expect(p, FC_TOKEN_RPAREN, "括弧を閉じる ')' が必要です")) {
+            fc_ast_free(inner);
+            return NULL;
+        }
+        return inner;
+    }
     if (p->current.kind == FC_TOKEN_IDENT) {
         advance(p);
         return new_node(p, FC_AST_IDENT, span);
@@ -246,6 +317,191 @@ static FcAstNode *parse_expression(Parser *p)
     }
     set_error(p, p->current.span, "式が必要です");
     return NULL;
+}
+
+/*
+{
+  "責務": { "parse_unary": "単項演算子（! - +）を読み、括弧・単項の式にする" },
+  "処理": [
+    "`~` は未決定の演算子なので診断する",
+    "単項演算子でなければparse_primaryに任せる",
+    "演算子の位置を持つOPERATORを作り、オペランドを再帰的に読んでUNARYにする"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "式のノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "未決定の演算子": "`~` は順位が未決定のため使えない" },
+  "補足": ["単項は二項より強いので、`-a * b` は `(-a) * b` になる"]
+}
+*/
+static FcAstNode *parse_unary(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *op;
+    FcAstNode *operand;
+    FcAstNode *node;
+
+    if (p->current.kind == FC_TOKEN_TILDE) {
+        set_error(p, p->current.span, UNDECIDED_OPERATOR_MESSAGE);
+        return NULL;
+    }
+    if (p->current.kind != FC_TOKEN_BANG && p->current.kind != FC_TOKEN_MINUS
+        && p->current.kind != FC_TOKEN_PLUS) {
+        return parse_primary(p);
+    }
+
+    op = new_node(p, FC_AST_OPERATOR, span);
+    if (op == NULL) {
+        return NULL;
+    }
+    advance(p);
+    operand = parse_unary(p);
+    if (operand == NULL) {
+        fc_ast_free(op);
+        return NULL;
+    }
+
+    span.end = operand->span.end;
+    node = new_node(p, FC_AST_UNARY, span);
+    if (node == NULL) {
+        fc_ast_free(op);
+        fc_ast_free(operand);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
+    if (add_child(p, node, op) != 0) {
+        fc_ast_free(operand);
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, operand) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_binary": "最小の優先順位min_prec以上の二項演算子を左結合で読み、BINARYの木にする" },
+  "処理": [
+    "左のオペランドを単項として読む",
+    "未決定の演算子が来たら診断する",
+    "順位がmin_prec未満の演算子が来たら止める",
+    "比較と等価を混ぜたら診断する",
+    "演算子の右側を順位+1で読み、左と合わせてBINARYを作る（同順位は左結合）"
+  ],
+  "引数": {
+    "p": "解析状態",
+    "min_prec": "この段より弱い演算子は読まずに戻る最小の順位"
+  },
+  "戻り値": [{ "FcAstNode *": "式のノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "未決定の演算子": "ビット・シフト演算子は使えない",
+    "比較と等価の混在": "`<` 系と `==` 系を括弧なしで並べると、順位の細部が未決定のため使えない"
+  },
+  "補足": ["比較と等価の相互順位は未決定なので、同じ段内で両方の種類が混ざった時は括弧で順序を示させる"]
+}
+*/
+static FcAstNode *parse_binary(Parser *p, int min_prec)
+{
+    FcAstNode *left = parse_unary(p);
+    /* 比較段の中で最初に現れた種類（-1は未定、0は< 系、1は== 系） */
+    int compare_class = -1;
+
+    if (left == NULL) {
+        return NULL;
+    }
+    for (;;) {
+        FcTokenKind kind = p->current.kind;
+        int prec;
+        FcSpan op_span = p->current.span;
+        FcAstNode *op;
+        FcAstNode *right;
+        FcAstNode *node;
+        FcSpan span;
+
+        if (is_undecided_operator(kind)) {
+            set_error(p, op_span, UNDECIDED_OPERATOR_MESSAGE);
+            fc_ast_free(left);
+            return NULL;
+        }
+        prec = binary_precedence(kind);
+        if (prec == PREC_NONE || prec < min_prec) {
+            return left;
+        }
+        if (prec == PREC_COMPARE) {
+            int class_now = (kind == FC_TOKEN_EQ || kind == FC_TOKEN_NE) ? 1 : 0;
+
+            if (compare_class != -1 && compare_class != class_now) {
+                set_error(p, op_span, "比較演算子と等価演算子の順序は未決定のため、括弧で順序を示してください");
+                fc_ast_free(left);
+                return NULL;
+            }
+            compare_class = class_now;
+        }
+
+        op = new_node(p, FC_AST_OPERATOR, op_span);
+        if (op == NULL) {
+            fc_ast_free(left);
+            return NULL;
+        }
+        advance(p);
+        right = parse_binary(p, prec + 1);
+        if (right == NULL) {
+            fc_ast_free(op);
+            fc_ast_free(left);
+            return NULL;
+        }
+
+        span = left->span;
+        span.end = right->span.end;
+        node = new_node(p, FC_AST_BINARY, span);
+        if (node == NULL) {
+            fc_ast_free(op);
+            fc_ast_free(left);
+            fc_ast_free(right);
+            return NULL;
+        }
+        /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
+        if (add_child(p, node, left) != 0) {
+            fc_ast_free(op);
+            fc_ast_free(right);
+            fc_ast_free(node);
+            return NULL;
+        }
+        if (add_child(p, node, op) != 0) {
+            fc_ast_free(right);
+            fc_ast_free(node);
+            return NULL;
+        }
+        if (add_child(p, node, right) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+        left = node;
+    }
+}
+
+/*
+{
+  "責務": { "parse_expression": "式を読む。確定済みの括弧・単項・算術・比較・論理演算子を対象にする" },
+  "処理": ["最小の順位を `||` に置き、parse_binaryで読む"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "式のノード。失敗時はNULL" }],
+  "副作用": { "p": "式の字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "式の欠落": "式の始まりになる字句がない",
+    "未決定の演算子": "ビット・シフト演算子・`~` は使えない",
+    "比較と等価の混在": "括弧なしで両方を並べると使えない"
+  },
+  "補足": ["`(` `)` は木に残さず、中の式の範囲を使う", "同じ順位の二項演算子は左結合"]
+}
+*/
+static FcAstNode *parse_expression(Parser *p)
+{
+    return parse_binary(p, PREC_OR);
 }
 
 /*

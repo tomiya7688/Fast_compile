@@ -27,7 +27,10 @@ typedef enum {
     "VAR_DECL: 子は IDENT（名前）、省略可能な TYPE_REF、式の順",
     "BLOCK: 子は文の列",
     "RETURN: 子は省略可能な式",
-    "IDENT / INT: 葉ノード。spanで元のソースを指す"
+    "IDENT / INT: 葉ノード。spanで元のソースを指す",
+    "UNARY: 子は OPERATOR（演算子の位置）、オペランドの順",
+    "BINARY: 子は左のオペランド、OPERATOR（演算子の位置）、右のオペランドの順",
+    "OPERATOR: 演算子1つの位置だけを持つ葉ノード。種類はspanで元のソースを指して判断する"
   ]
 }
 */
@@ -40,7 +43,10 @@ typedef enum {
     FC_AST_VAR_DECL,
     FC_AST_RETURN,
     FC_AST_IDENT,
-    FC_AST_INT
+    FC_AST_INT,
+    FC_AST_UNARY,
+    FC_AST_BINARY,
+    FC_AST_OPERATOR
 } FcAstKind;
 
 /*
