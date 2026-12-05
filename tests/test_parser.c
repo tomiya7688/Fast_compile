@@ -241,21 +241,76 @@ static int test_operator_precedence(void)
     return 0;
 }
 
-/* 未決定の演算子・比較と等価の混在・括弧の欠落・オペランドの欠落を位置付きで拒否することを確認する */
+/* ビット・シフト・比較・等価の順位をASTで確認する（C言語に近い表） */
+static int test_bitwise_and_shift_precedence(void)
+{
+    /* a | b ^ c & d は a | (b ^ (c & d)) */
+    CHECK(expect_dump("fn f(void) { return a | b ^ c & d; }",
+        "PROGRAM 1:1-1:37\n"
+        "  FUNCTION 1:1-1:37\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:37\n"
+        "      RETURN 1:14-1:35\n"
+        "        BINARY 1:21-1:34\n"
+        "          IDENT 1:21-1:22\n"
+        "          OPERATOR 1:23-1:24\n"
+        "          BINARY 1:25-1:34\n"
+        "            IDENT 1:25-1:26\n"
+        "            OPERATOR 1:27-1:28\n"
+        "            BINARY 1:29-1:34\n"
+        "              IDENT 1:29-1:30\n"
+        "              OPERATOR 1:31-1:32\n"
+        "              IDENT 1:33-1:34\n") == 0);
+
+    /* 1 < 2 == 3 は (1 < 2) == 3（比較は等価より強い） */
+    CHECK(expect_dump("const s = 1 < 2 == 3;",
+        "PROGRAM 1:1-1:22\n"
+        "  VAR_DECL 1:1-1:22\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:11-1:21\n"
+        "      BINARY 1:11-1:16\n"
+        "        INT 1:11-1:12\n"
+        "        OPERATOR 1:13-1:14\n"
+        "        INT 1:15-1:16\n"
+        "      OPERATOR 1:17-1:19\n"
+        "      INT 1:20-1:21\n") == 0);
+
+    /* 1 << 2 + 3 は 1 << (2 + 3)（シフトは加減算より弱い） */
+    CHECK(expect_dump("const t = 1 << 2 + 3;",
+        "PROGRAM 1:1-1:22\n"
+        "  VAR_DECL 1:1-1:22\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:11-1:21\n"
+        "      INT 1:11-1:12\n"
+        "      OPERATOR 1:13-1:15\n"
+        "      BINARY 1:16-1:21\n"
+        "        INT 1:16-1:17\n"
+        "        OPERATOR 1:18-1:19\n"
+        "        INT 1:20-1:21\n") == 0);
+
+    /* ~1 + 2 は (~1) + 2（単項は二項より強い） */
+    CHECK(expect_dump("const n = ~1 + 2;",
+        "PROGRAM 1:1-1:18\n"
+        "  VAR_DECL 1:1-1:18\n"
+        "    IDENT 1:7-1:8\n"
+        "    BINARY 1:11-1:17\n"
+        "      UNARY 1:11-1:13\n"
+        "        OPERATOR 1:11-1:12\n"
+        "        INT 1:12-1:13\n"
+        "      OPERATOR 1:14-1:15\n"
+        "      INT 1:16-1:17\n") == 0);
+    return 0;
+}
+
+/* 括弧の欠落と、演算子の右側（オペランド）の欠落を位置付きで拒否することを確認する */
 static int test_operator_errors(void)
 {
-    /* ビット演算子・シフト演算子・~ は順位が未決定なので、使った位置で拒否する */
-    CHECK(expect_error("const n = 1 & 2;", "ビット演算子・シフト演算子は優先順位が未決定のため使えません", 1, 13) == 0);
-    CHECK(expect_error("const n = 1 << 2;", "ビット演算子・シフト演算子は優先順位が未決定のため使えません", 1, 13) == 0);
-    CHECK(expect_error("fn main(void) { return ~1; }", "ビット演算子・シフト演算子は優先順位が未決定のため使えません", 1, 24) == 0);
-    /* 比較と等価を括弧なしで混ぜた時は、混ざった演算子の位置で拒否する */
-    CHECK(expect_error("const n = 1 < 2 == 3;",
-        "比較演算子と等価演算子の順序は未決定のため、括弧で順序を示してください", 1, 17) == 0);
-    CHECK(expect_error("const n = 1 == 2 < 3;",
-        "比較演算子と等価演算子の順序は未決定のため、括弧で順序を示してください", 1, 18) == 0);
-    /* 閉じ括弧の欠落と、演算子の右側の欠落 */
+    /* 閉じ括弧の欠落 */
     CHECK(expect_error("const n = (1 + 2;", "括弧を閉じる ')' が必要です", 1, 17) == 0);
+    /* 演算子の右側が無い（ビット演算子・単項の後も同じ扱い） */
     CHECK(expect_error("fn main(void) { return 1 +; }", "式が必要です", 1, 27) == 0);
+    CHECK(expect_error("const n = 1 & ;", "式が必要です", 1, 15) == 0);
+    CHECK(expect_error("const n = ~;", "式が必要です", 1, 12) == 0);
     return 0;
 }
 
@@ -294,6 +349,9 @@ int main(void)
         return 1;
     }
     if (test_operator_precedence() != 0) {
+        return 1;
+    }
+    if (test_bitwise_and_shift_precedence() != 0) {
         return 1;
     }
     if (test_operator_errors() != 0) {
