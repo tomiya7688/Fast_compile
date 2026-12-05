@@ -243,7 +243,9 @@ typedef enum {
     FC_TOKEN_KW_FN,
     FC_TOKEN_KW_CONST,
     FC_TOKEN_KW_VAR,
-    FC_TOKEN_KW_RETURN
+    FC_TOKEN_KW_RETURN,
+    FC_TOKEN_KW_STRUCT,
+    FC_TOKEN_KW_ENUM
 } FcTokenKind;
 
 /*

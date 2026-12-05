@@ -158,7 +158,9 @@ static FcTokenKind classify_word(const unsigned char *word, size_t length)
         {"fn", FC_TOKEN_KW_FN},
         {"const", FC_TOKEN_KW_CONST},
         {"var", FC_TOKEN_KW_VAR},
-        {"return", FC_TOKEN_KW_RETURN}
+        {"return", FC_TOKEN_KW_RETURN},
+        {"struct", FC_TOKEN_KW_STRUCT},
+        {"enum", FC_TOKEN_KW_ENUM}
     };
     size_t i;
 
@@ -337,6 +339,8 @@ const char *fc_token_kind_name(FcTokenKind kind)
     case FC_TOKEN_KW_CONST: return "KW_CONST";
     case FC_TOKEN_KW_VAR: return "KW_VAR";
     case FC_TOKEN_KW_RETURN: return "KW_RETURN";
+    case FC_TOKEN_KW_STRUCT: return "KW_STRUCT";
+    case FC_TOKEN_KW_ENUM: return "KW_ENUM";
     default: return "UNKNOWN";
     }
 }

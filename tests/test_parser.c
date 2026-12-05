@@ -166,7 +166,7 @@ static int test_syntax_errors(void)
     /* 解釈できない字句は位置付きで報告する */
     CHECK(expect_error("@", "解釈できない字句です", 1, 1) == 0);
     /* 宣言以外で始まる入力は宣言が必要だと報告する */
-    CHECK(expect_error("return 0;", "宣言（fn・const・var）が必要です", 1, 1) == 0);
+    CHECK(expect_error("return 0;", "宣言（fn・const・var・struct・enum）が必要です", 1, 1) == 0);
     return 0;
 }
 
@@ -314,6 +314,66 @@ static int test_operator_errors(void)
     return 0;
 }
 
+/* struct（field・省略可能なdefault）、enum（明示値）、静的methodがASTになることを確認する */
+static int test_struct_enum_method(void)
+{
+    /* field の ; 区切りと、default 式の有無 */
+    CHECK(expect_dump("struct User { id: int; active: int = 1; }",
+        "PROGRAM 1:1-1:42\n"
+        "  STRUCT 1:1-1:42\n"
+        "    IDENT 1:8-1:12\n"
+        "    FIELD 1:15-1:22\n"
+        "      IDENT 1:15-1:17\n"
+        "      TYPE_REF 1:19-1:22\n"
+        "    FIELD 1:24-1:39\n"
+        "      IDENT 1:24-1:30\n"
+        "      TYPE_REF 1:32-1:35\n"
+        "      INT 1:38-1:39\n") == 0);
+
+    /* enum の , 区切りと明示値 */
+    CHECK(expect_dump("enum State { Idle = 0, Running = 1 }",
+        "PROGRAM 1:1-1:37\n"
+        "  ENUM 1:1-1:37\n"
+        "    IDENT 1:6-1:11\n"
+        "    ENUM_MEMBER 1:14-1:22\n"
+        "      IDENT 1:14-1:18\n"
+        "      INT 1:21-1:22\n"
+        "    ENUM_MEMBER 1:24-1:35\n"
+        "      IDENT 1:24-1:31\n"
+        "      INT 1:34-1:35\n") == 0);
+
+    /* fn 型.名前 は受け手の型を先頭の子にするMETHOD */
+    CHECK(expect_dump("fn User.print(void) -> int { return 0; }",
+        "PROGRAM 1:1-1:41\n"
+        "  METHOD 1:1-1:41\n"
+        "    TYPE_REF 1:4-1:8\n"
+        "    IDENT 1:9-1:14\n"
+        "    TYPE_REF 1:24-1:27\n"
+        "    BLOCK 1:28-1:41\n"
+        "      RETURN 1:30-1:39\n"
+        "        INT 1:37-1:38\n") == 0);
+    return 0;
+}
+
+/* struct・enum・methodの欠落（; , = { } の欠落、名前の欠落、末尾の,）を位置付きで拒否することを確認する */
+static int test_struct_enum_errors(void)
+{
+    /* field の末尾 ; が無い（} の位置） */
+    CHECK(expect_error("struct U { id: int }", "フィールドの後に ';' が必要です", 1, 20) == 0);
+    /* enum値に = が無い */
+    CHECK(expect_error("enum E { A }", "enum値には '=' で明示値が必要です", 1, 12) == 0);
+    /* enum値の間に , が無い */
+    CHECK(expect_error("enum E { A = 1 B = 2 }", "enum値の後に ',' または '}' が必要です", 1, 16) == 0);
+    /* 末尾の , の後に値が無い */
+    CHECK(expect_error("enum E { A = 1, }", "enum値の名前が必要です", 1, 17) == 0);
+    /* struct が閉じない（EOFの位置） */
+    CHECK(expect_error("struct U { id: int;", "structを閉じる '}' が必要です", 1, 20) == 0);
+    /* struct の名前が無い、メソッドの名前が無い */
+    CHECK(expect_error("struct { }", "struct名が必要です", 1, 8) == 0);
+    CHECK(expect_error("fn User.(void) { }", "メソッド名が必要です", 1, 9) == 0);
+    return 0;
+}
+
 /* 最初のエラーだけが残り、NULL診断・NULLソースでも落ちないことを確認する */
 static int test_error_robustness(void)
 {
@@ -355,6 +415,12 @@ int main(void)
         return 1;
     }
     if (test_operator_errors() != 0) {
+        return 1;
+    }
+    if (test_struct_enum_method() != 0) {
+        return 1;
+    }
+    if (test_struct_enum_errors() != 0) {
         return 1;
     }
     if (test_error_robustness() != 0) {

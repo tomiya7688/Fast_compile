@@ -155,6 +155,11 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_UNARY: return "UNARY";
     case FC_AST_BINARY: return "BINARY";
     case FC_AST_OPERATOR: return "OPERATOR";
+    case FC_AST_STRUCT: return "STRUCT";
+    case FC_AST_FIELD: return "FIELD";
+    case FC_AST_ENUM: return "ENUM";
+    case FC_AST_ENUM_MEMBER: return "ENUM_MEMBER";
+    case FC_AST_METHOD: return "METHOD";
     default: return "UNKNOWN";
     }
 }

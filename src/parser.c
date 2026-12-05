@@ -512,9 +512,10 @@ static FcAstNode *parse_param(Parser *p)
 
 /*
 {
-  "責務": { "parse_function": "fn宣言を読み、FUNCTIONノードにする" },
+  "責務": { "parse_function": "fn宣言を読み、FUNCTIONまたはMETHODノードにする" },
   "処理": [
     "fnを消費し、関数名を読む",
+    "名前の後に `.` があれば、それを受け手の型としてメソッド名を読む（METHOD）",
     "`(` を確認し、`void` または空、もしくは引数の列を読む",
     "`)` を確認する",
     "`->` があれば戻り値の型を読む",
@@ -536,18 +537,38 @@ static FcAstNode *parse_function(Parser *p)
     FcSpan span = p->current.span;
     FcAstNode *function;
     FcAstNode *name;
+    FcAstNode *receiver = NULL;
     FcAstNode *param;
     FcAstNode *type;
     FcAstNode *body;
+    FcAstKind kind = FC_AST_FUNCTION;
 
     advance(p); /* fn */
     name = parse_identifier(p, "関数名が必要です");
     if (name == NULL) {
         return NULL;
     }
-    function = new_node(p, FC_AST_FUNCTION, span);
+    /* `fn 型.名前` の形はメソッド。受け手の型を先頭の子にする */
+    if (p->current.kind == FC_TOKEN_DOT) {
+        advance(p);
+        receiver = name;
+        receiver->kind = FC_AST_TYPE_REF;
+        kind = FC_AST_METHOD;
+        name = parse_identifier(p, "メソッド名が必要です");
+        if (name == NULL) {
+            fc_ast_free(receiver);
+            return NULL;
+        }
+    }
+    function = new_node(p, kind, span);
     if (function == NULL) {
         fc_ast_free(name);
+        fc_ast_free(receiver);
+        return NULL;
+    }
+    if (receiver != NULL && add_child(p, function, receiver) != 0) {
+        fc_ast_free(name);
+        fc_ast_free(function);
         return NULL;
     }
     if (add_child(p, function, name) != 0) {
@@ -802,6 +823,262 @@ static FcAstNode *parse_block(Parser *p)
     return block;
 }
 
+/*
+{
+  "責務": { "parse_field": "struct の field 1つ（名前: 型 [= 式] ;）を読み、FIELDにする" },
+  "処理": [
+    "名前の識別子を読み、`:` と型を読む",
+    "`=` があればdefaultの式を読む",
+    "末尾の `;` を確認する",
+    "名前・型・（あれば）式を子に持つFIELDを作る"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "FIELDノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "名前の欠落": "フィールド名が識別子でない",
+    "`:` の欠落": "名前の後にコロンが無い",
+    "`;` の欠落": "field の末尾に `;` が無い"
+  },
+  "補足": ["FIELDの範囲は名前から最後の子（型またはdefault式）までで、`;` は含めない"]
+}
+*/
+static FcAstNode *parse_field(Parser *p)
+{
+    FcAstNode *field;
+    FcAstNode *name;
+    FcAstNode *type;
+    FcAstNode *init = NULL;
+    FcSpan span;
+
+    name = parse_identifier(p, "フィールド名が必要です");
+    if (name == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_COLON, "フィールドの型の前に ':' が必要です")) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    type = parse_type(p);
+    if (type == NULL) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    if (p->current.kind == FC_TOKEN_ASSIGN) {
+        advance(p);
+        init = parse_expression(p);
+        if (init == NULL) {
+            fc_ast_free(name);
+            fc_ast_free(type);
+            return NULL;
+        }
+    }
+    span = name->span;
+    span.end = (init != NULL ? init : type)->span.end;
+    if (!expect(p, FC_TOKEN_SEMICOLON, "フィールドの後に ';' が必要です")) {
+        fc_ast_free(name);
+        fc_ast_free(type);
+        fc_ast_free(init);
+        return NULL;
+    }
+
+    field = new_node(p, FC_AST_FIELD, span);
+    if (field == NULL) {
+        fc_ast_free(name);
+        fc_ast_free(type);
+        fc_ast_free(init);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
+    if (add_child(p, field, name) != 0) {
+        fc_ast_free(type);
+        fc_ast_free(init);
+        fc_ast_free(field);
+        return NULL;
+    }
+    if (add_child(p, field, type) != 0) {
+        fc_ast_free(init);
+        fc_ast_free(field);
+        return NULL;
+    }
+    if (add_child(p, field, init) != 0) {
+        fc_ast_free(field);
+        return NULL;
+    }
+    return field;
+}
+
+/*
+{
+  "責務": { "parse_struct": "struct宣言を読み、STRUCTにする" },
+  "処理": [
+    "structを消費し、名前と `{` を読む",
+    "`}` まで field を読んで子に追加する",
+    "EOFに達したら `}` の欠落として診断する",
+    "`}` を消費してSTRUCTを作る"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "STRUCTノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`}` の欠落": "EOFまで `}` が現れない" },
+  "補足": ["field が0個のstructも受理する（意味検査は後続）"]
+}
+*/
+static FcAstNode *parse_struct(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+    FcAstNode *name;
+
+    advance(p); /* struct */
+    name = parse_identifier(p, "struct名が必要です");
+    if (name == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_LBRACE, "struct名の後に '{' が必要です")) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    node = new_node(p, FC_AST_STRUCT, span);
+    if (node == NULL) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    if (add_child(p, node, name) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    while (p->current.kind != FC_TOKEN_RBRACE) {
+        FcAstNode *field;
+
+        if (p->current.kind == FC_TOKEN_EOF) {
+            set_error(p, p->current.span, "structを閉じる '}' が必要です");
+            fc_ast_free(node);
+            return NULL;
+        }
+        field = parse_field(p);
+        if (add_child(p, node, field) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+    }
+    node->span.end = p->current.span.end;
+    advance(p); /* } */
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_enum_member": "enum の値1つ（名前 = 式）を読み、ENUM_MEMBERにする" },
+  "処理": ["名前の識別子を読む", "`=` を確認し、明示値の式を読む", "名前と式を子に持つENUM_MEMBERを作る"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "ENUM_MEMBERノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`=` の欠落": "明示値が無い（enumの値は省略できない）" }
+}
+*/
+static FcAstNode *parse_enum_member(Parser *p)
+{
+    FcAstNode *member;
+    FcAstNode *name;
+    FcAstNode *value;
+    FcSpan span;
+
+    name = parse_identifier(p, "enum値の名前が必要です");
+    if (name == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_ASSIGN, "enum値には '=' で明示値が必要です")) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    value = parse_expression(p);
+    if (value == NULL) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    span = name->span;
+    span.end = value->span.end;
+    member = new_node(p, FC_AST_ENUM_MEMBER, span);
+    if (member == NULL) {
+        fc_ast_free(name);
+        fc_ast_free(value);
+        return NULL;
+    }
+    if (add_child(p, member, name) != 0) {
+        fc_ast_free(value);
+        fc_ast_free(member);
+        return NULL;
+    }
+    if (add_child(p, member, value) != 0) {
+        fc_ast_free(member);
+        return NULL;
+    }
+    return member;
+}
+
+/*
+{
+  "責務": { "parse_enum": "enum宣言を読み、ENUMにする" },
+  "処理": [
+    "enumを消費し、名前と `{` を読む",
+    "値を `,` で区切って読む",
+    "`}` を確認してENUMを作る"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "ENUMノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "値の区切りの欠落": "値の後に `,` も `}` も無い",
+    "末尾のカンマ": "`,` の後に値が無いと名前の欠落として診断する"
+  },
+  "補足": ["値は1つ以上必要。末尾の `,` は受理しない（仕様の例に合わせる）"]
+}
+*/
+static FcAstNode *parse_enum(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+    FcAstNode *name;
+
+    advance(p); /* enum */
+    name = parse_identifier(p, "enum名が必要です");
+    if (name == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_LBRACE, "enum名の後に '{' が必要です")) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    node = new_node(p, FC_AST_ENUM, span);
+    if (node == NULL) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    if (add_child(p, node, name) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    for (;;) {
+        FcAstNode *member = parse_enum_member(p);
+
+        if (add_child(p, node, member) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+        if (p->current.kind != FC_TOKEN_COMMA) {
+            break;
+        }
+        advance(p); /* , */
+    }
+    node->span.end = p->current.span.end;
+    if (!expect(p, FC_TOKEN_RBRACE, "enum値の後に ',' または '}' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
 FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic)
 {
     Parser p;
@@ -842,6 +1119,10 @@ FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic)
 
         if (p.current.kind == FC_TOKEN_KW_FN) {
             item = parse_function(&p);
+        } else if (p.current.kind == FC_TOKEN_KW_STRUCT) {
+            item = parse_struct(&p);
+        } else if (p.current.kind == FC_TOKEN_KW_ENUM) {
+            item = parse_enum(&p);
         } else if (p.current.kind == FC_TOKEN_KW_CONST || p.current.kind == FC_TOKEN_KW_VAR) {
             item = parse_var_decl(&p);
         } else if (p.current.kind == FC_TOKEN_RBRACE) {
@@ -851,7 +1132,7 @@ FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic)
             set_error(&p, p.current.span, "解釈できない字句です");
             item = NULL;
         } else {
-            set_error(&p, p.current.span, "宣言（fn・const・var）が必要です");
+            set_error(&p, p.current.span, "宣言（fn・const・var・struct・enum）が必要です");
             item = NULL;
         }
         if (add_child(&p, program, item) != 0) {

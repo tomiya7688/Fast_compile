@@ -30,7 +30,12 @@ typedef enum {
     "IDENT / INT: 葉ノード。spanで元のソースを指す",
     "UNARY: 子は OPERATOR（演算子の位置）、オペランドの順",
     "BINARY: 子は左のオペランド、OPERATOR（演算子の位置）、右のオペランドの順",
-    "OPERATOR: 演算子1つの位置だけを持つ葉ノード。種類はspanで元のソースを指して判断する"
+    "OPERATOR: 演算子1つの位置だけを持つ葉ノード。種類はspanで元のソースを指して判断する",
+    "STRUCT: 子は IDENT（名前）と FIELD の列",
+    "FIELD: 子は IDENT（名前）、TYPE_REF（型）、省略可能なdefaultの式の順",
+    "ENUM: 子は IDENT（名前）と ENUM_MEMBER の列",
+    "ENUM_MEMBER: 子は IDENT（名前）と明示値の式の順",
+    "METHOD: 子は TYPE_REF（受け手の型）、IDENT（名前）、PARAM の列、省略可能な TYPE_REF（戻り値型）、BLOCK（本体）の順"
   ]
 }
 */
@@ -46,7 +51,12 @@ typedef enum {
     FC_AST_INT,
     FC_AST_UNARY,
     FC_AST_BINARY,
-    FC_AST_OPERATOR
+    FC_AST_OPERATOR,
+    FC_AST_STRUCT,
+    FC_AST_FIELD,
+    FC_AST_ENUM,
+    FC_AST_ENUM_MEMBER,
+    FC_AST_METHOD
 } FcAstKind;
 
 /*
