@@ -160,6 +160,16 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_ENUM: return "ENUM";
     case FC_AST_ENUM_MEMBER: return "ENUM_MEMBER";
     case FC_AST_METHOD: return "METHOD";
+    case FC_AST_ASSIGN: return "ASSIGN";
+    case FC_AST_IF: return "IF";
+    case FC_AST_WHILE: return "WHILE";
+    case FC_AST_FOR: return "FOR";
+    case FC_AST_EMPTY: return "EMPTY";
+    case FC_AST_SWITCH: return "SWITCH";
+    case FC_AST_CASE: return "CASE";
+    case FC_AST_DEFAULT: return "DEFAULT";
+    case FC_AST_BREAK: return "BREAK";
+    case FC_AST_CONTINUE: return "CONTINUE";
     default: return "UNKNOWN";
     }
 }

@@ -160,7 +160,16 @@ static FcTokenKind classify_word(const unsigned char *word, size_t length)
         {"var", FC_TOKEN_KW_VAR},
         {"return", FC_TOKEN_KW_RETURN},
         {"struct", FC_TOKEN_KW_STRUCT},
-        {"enum", FC_TOKEN_KW_ENUM}
+        {"enum", FC_TOKEN_KW_ENUM},
+        {"if", FC_TOKEN_KW_IF},
+        {"else", FC_TOKEN_KW_ELSE},
+        {"while", FC_TOKEN_KW_WHILE},
+        {"for", FC_TOKEN_KW_FOR},
+        {"switch", FC_TOKEN_KW_SWITCH},
+        {"case", FC_TOKEN_KW_CASE},
+        {"default", FC_TOKEN_KW_DEFAULT},
+        {"break", FC_TOKEN_KW_BREAK},
+        {"continue", FC_TOKEN_KW_CONTINUE}
     };
     size_t i;
 
@@ -341,6 +350,15 @@ const char *fc_token_kind_name(FcTokenKind kind)
     case FC_TOKEN_KW_RETURN: return "KW_RETURN";
     case FC_TOKEN_KW_STRUCT: return "KW_STRUCT";
     case FC_TOKEN_KW_ENUM: return "KW_ENUM";
+    case FC_TOKEN_KW_IF: return "KW_IF";
+    case FC_TOKEN_KW_ELSE: return "KW_ELSE";
+    case FC_TOKEN_KW_WHILE: return "KW_WHILE";
+    case FC_TOKEN_KW_FOR: return "KW_FOR";
+    case FC_TOKEN_KW_SWITCH: return "KW_SWITCH";
+    case FC_TOKEN_KW_CASE: return "KW_CASE";
+    case FC_TOKEN_KW_DEFAULT: return "KW_DEFAULT";
+    case FC_TOKEN_KW_BREAK: return "KW_BREAK";
+    case FC_TOKEN_KW_CONTINUE: return "KW_CONTINUE";
     default: return "UNKNOWN";
     }
 }

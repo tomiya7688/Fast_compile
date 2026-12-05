@@ -35,7 +35,16 @@ typedef enum {
     "FIELD: 子は IDENT（名前）、TYPE_REF（型）、省略可能なdefaultの式の順",
     "ENUM: 子は IDENT（名前）と ENUM_MEMBER の列",
     "ENUM_MEMBER: 子は IDENT（名前）と明示値の式の順",
-    "METHOD: 子は TYPE_REF（受け手の型）、IDENT（名前）、PARAM の列、省略可能な TYPE_REF（戻り値型）、BLOCK（本体）の順"
+    "METHOD: 子は TYPE_REF（受け手の型）、IDENT（名前）、PARAM の列、省略可能な TYPE_REF（戻り値型）、BLOCK（本体）の順",
+    "ASSIGN: 子は IDENT（代入先）と式の順。文としては `;` で終わり、for の初期化・更新にも使う",
+    "IF: 子は条件式、then の BLOCK、省略可能な else（IF または BLOCK）の順",
+    "WHILE: 子は条件式と BLOCK の順",
+    "FOR: 子は必ず4つ。初期化（VAR_DECL・ASSIGN・EMPTY）、条件（式・EMPTY）、更新（ASSIGN・EMPTY）、BLOCK の順",
+    "EMPTY: 省略された for の節を表す、幅0の葉ノード。省略位置の範囲を持つ",
+    "SWITCH: 子は対象の式と CASE・DEFAULT の列",
+    "CASE: 子は値の式と BLOCK の順",
+    "DEFAULT: 子は BLOCK のみ",
+    "BREAK / CONTINUE: 子を持たない葉ノード。キーワードと `;` の範囲を持つ"
   ]
 }
 */
@@ -56,7 +65,17 @@ typedef enum {
     FC_AST_FIELD,
     FC_AST_ENUM,
     FC_AST_ENUM_MEMBER,
-    FC_AST_METHOD
+    FC_AST_METHOD,
+    FC_AST_ASSIGN,
+    FC_AST_IF,
+    FC_AST_WHILE,
+    FC_AST_FOR,
+    FC_AST_EMPTY,
+    FC_AST_SWITCH,
+    FC_AST_CASE,
+    FC_AST_DEFAULT,
+    FC_AST_BREAK,
+    FC_AST_CONTINUE
 } FcAstKind;
 
 /*

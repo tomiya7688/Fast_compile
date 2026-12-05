@@ -374,6 +374,108 @@ static int test_struct_enum_errors(void)
     return 0;
 }
 
+/* if・else if・else・while・3節for・switch・break・continue・代入が期待する木になることを確認する */
+static int test_control_flow(void)
+{
+    CHECK(expect_dump("fn f(void) { if (a) { return 1; } else { return 2; } }",
+        "PROGRAM 1:1-1:55\n"
+        "  FUNCTION 1:1-1:55\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:55\n"
+        "      IF 1:14-1:53\n"
+        "        IDENT 1:18-1:19\n"
+        "        BLOCK 1:21-1:34\n"
+        "          RETURN 1:23-1:32\n"
+        "            INT 1:30-1:31\n"
+        "        BLOCK 1:40-1:53\n"
+        "          RETURN 1:42-1:51\n"
+        "            INT 1:49-1:50\n") == 0);
+    CHECK(expect_dump("fn f(void) { while (a < 3) { break; } }",
+        "PROGRAM 1:1-1:40\n"
+        "  FUNCTION 1:1-1:40\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:40\n"
+        "      WHILE 1:14-1:38\n"
+        "        BINARY 1:21-1:26\n"
+        "          IDENT 1:21-1:22\n"
+        "          OPERATOR 1:23-1:24\n"
+        "          INT 1:25-1:26\n"
+        "        BLOCK 1:28-1:38\n"
+        "          BREAK 1:30-1:36\n") == 0);
+    CHECK(expect_dump("fn f(void) { for (var i: int = 0; i < 3; i = i + 1) { continue; } }",
+        "PROGRAM 1:1-1:68\n"
+        "  FUNCTION 1:1-1:68\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:68\n"
+        "      FOR 1:14-1:66\n"
+        "        VAR_DECL 1:19-1:33\n"
+        "          IDENT 1:23-1:24\n"
+        "          TYPE_REF 1:26-1:29\n"
+        "          INT 1:32-1:33\n"
+        "        BINARY 1:35-1:40\n"
+        "          IDENT 1:35-1:36\n"
+        "          OPERATOR 1:37-1:38\n"
+        "          INT 1:39-1:40\n"
+        "        ASSIGN 1:42-1:51\n"
+        "          IDENT 1:42-1:43\n"
+        "          BINARY 1:46-1:51\n"
+        "            IDENT 1:46-1:47\n"
+        "            OPERATOR 1:48-1:49\n"
+        "            INT 1:50-1:51\n"
+        "        BLOCK 1:53-1:66\n"
+        "          CONTINUE 1:55-1:64\n") == 0);
+    CHECK(expect_dump("fn f(void) { for (;;) { break; } }",
+        "PROGRAM 1:1-1:35\n"
+        "  FUNCTION 1:1-1:35\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:35\n"
+        "      FOR 1:14-1:33\n"
+        "        EMPTY 1:19-1:19\n"
+        "        EMPTY 1:20-1:20\n"
+        "        EMPTY 1:21-1:21\n"
+        "        BLOCK 1:23-1:33\n"
+        "          BREAK 1:25-1:31\n") == 0);
+    CHECK(expect_dump("fn f(void) { switch (x) { case 1 { return 1; } default { return 0; } } }",
+        "PROGRAM 1:1-1:73\n"
+        "  FUNCTION 1:1-1:73\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:73\n"
+        "      SWITCH 1:14-1:71\n"
+        "        IDENT 1:22-1:23\n"
+        "        CASE 1:27-1:47\n"
+        "          INT 1:32-1:33\n"
+        "          BLOCK 1:34-1:47\n"
+        "            RETURN 1:36-1:45\n"
+        "              INT 1:43-1:44\n"
+        "        DEFAULT 1:48-1:69\n"
+        "          BLOCK 1:56-1:69\n"
+        "            RETURN 1:58-1:67\n"
+        "              INT 1:65-1:66\n") == 0);
+    CHECK(expect_dump("fn f(void) { x = 2; }",
+        "PROGRAM 1:1-1:22\n"
+        "  FUNCTION 1:1-1:22\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:22\n"
+        "      ASSIGN 1:14-1:20\n"
+        "        IDENT 1:14-1:15\n"
+        "        INT 1:18-1:19\n") == 0);
+    return 0;
+}
+
+/* 制御構文の欠落（括弧・`;`・for…in・case以外）を位置付きで拒否することを確認する */
+static int test_control_flow_errors(void)
+{
+    CHECK(expect_error("fn f(void) { for (x in xs) { } }", "'in' による繰り返しは使えません（for は3節形式のみ）", 1, 21) == 0);
+    CHECK(expect_error("fn f(void) { if a { } }", "if の後に '(' が必要です", 1, 17) == 0);
+    CHECK(expect_error("fn f(void) { while (a { } }", "条件式を閉じる ')' が必要です", 1, 23) == 0);
+    CHECK(expect_error("fn f(void) { switch (x) { 1 { } } }", "switch の中は case または default が必要です", 1, 27) == 0);
+    CHECK(expect_error("fn f(void) { break }", "';' が必要です", 1, 20) == 0);
+    CHECK(expect_error("fn f(void) { x = ; }", "式が必要です", 1, 18) == 0);
+    CHECK(expect_error("fn f(void) { x 1; }", "代入に '=' が必要です", 1, 16) == 0);
+    CHECK(expect_error("fn f(void) { for (i = 0 i < 3; ) { } }", "for の初期化の後に ';' が必要です", 1, 25) == 0);
+    return 0;
+}
+
 /* 最初のエラーだけが残り、NULL診断・NULLソースでも落ちないことを確認する */
 static int test_error_robustness(void)
 {
@@ -421,6 +523,12 @@ int main(void)
         return 1;
     }
     if (test_struct_enum_errors() != 0) {
+        return 1;
+    }
+    if (test_control_flow() != 0) {
+        return 1;
+    }
+    if (test_control_flow_errors() != 0) {
         return 1;
     }
     if (test_error_robustness() != 0) {

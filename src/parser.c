@@ -669,23 +669,22 @@ static FcAstNode *parse_return(Parser *p)
 
 /*
 {
-  "責務": { "parse_var_decl": "const・varの宣言を読み、VAR_DECLにする" },
+  "責務": { "parse_var_decl_body": "const・varの宣言を `;` の手前まで読み、VAR_DECLにする" },
   "処理": [
     "const/varを消費し、名前を読む",
     "`:` があれば型を読む",
     "`=` を確認し、式を読む",
-    "`;` を確認し、子をまとめてVAR_DECLを作る"
+    "子をまとめてVAR_DECLを作る。`;` は呼び出し側が確認する（for の初期化でも使うため）"
   ],
   "引数": { "p": "解析状態" },
-  "戻り値": [{ "FcAstNode *": "VAR_DECLノード。失敗時はNULL" }],
+  "戻り値": [{ "FcAstNode *": "VAR_DECLノード（範囲は式の末尾まで）。失敗時はNULL" }],
   "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
   "エラー": {
-    "`=` の欠落": "初期化式が無い（今回は初期化を必須とする）",
-    "`;` の欠落": "宣言の末尾に `;` が無い"
+    "`=` の欠落": "初期化式が無い（今回は初期化を必須とする）"
   }
 }
 */
-static FcAstNode *parse_var_decl(Parser *p)
+static FcAstNode *parse_var_decl_body(Parser *p)
 {
     FcSpan span = p->current.span;
     FcAstNode *node;
@@ -717,15 +716,7 @@ static FcAstNode *parse_var_decl(Parser *p)
         fc_ast_free(type);
         return NULL;
     }
-    if (p->current.kind != FC_TOKEN_SEMICOLON) {
-        set_error(p, p->current.span, "';' が必要です");
-        fc_ast_free(name);
-        fc_ast_free(type);
-        fc_ast_free(init);
-        return NULL;
-    }
-    span.end = p->current.span.end;
-    advance(p);
+    span.end = init->span.end;
 
     node = new_node(p, FC_AST_VAR_DECL, span);
     if (node == NULL) {
@@ -755,12 +746,537 @@ static FcAstNode *parse_var_decl(Parser *p)
 
 /*
 {
-  "責務": { "parse_statement": "ブロック内の文を1つ読む（return または変数宣言のみ対応）" },
+  "責務": { "finish_statement": "文の末尾の `;` を確認し、範囲を `;` まで広げる" },
+  "処理": [
+    "nodeがNULLなら失敗済みなので何もせずNULLを返す",
+    "先頭が `;` なら消費し、その範囲までnodeを広げる",
+    "`;` が無ければ診断を書き、nodeを解放する"
+  ],
+  "引数": {
+    "p": "解析状態",
+    "node": "`;` の手前までを読んだ文のノード。所有を受け取る"
+  },
+  "戻り値": [{ "FcAstNode *": "`;` まで含めた文のノード。失敗時はNULL" }],
+  "副作用": { "p": "`;` を消費する。失敗時はfailedが1になる", "node": "失敗時は解放される" },
+  "エラー": { "`;` の欠落": "文の末尾に `;` が無い" }
+}
+*/
+static FcAstNode *finish_statement(Parser *p, FcAstNode *node)
+{
+    if (node == NULL) {
+        return NULL;
+    }
+    if (p->current.kind != FC_TOKEN_SEMICOLON) {
+        set_error(p, p->current.span, "';' が必要です");
+        fc_ast_free(node);
+        return NULL;
+    }
+    node->span.end = p->current.span.end;
+    advance(p);
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_var_decl": "const・varの宣言を読み、末尾の `;` まで含めてVAR_DECLにする" },
+  "処理": ["parse_var_decl_bodyで宣言を読む", "finish_statementで `;` を確認する"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "VAR_DECLノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`;` の欠落": "宣言の末尾に `;` が無い" }
+}
+*/
+static FcAstNode *parse_var_decl(Parser *p)
+{
+    return finish_statement(p, parse_var_decl_body(p));
+}
+
+/*
+{
+  "責務": { "parse_assignment": "代入 `名前 = 式` を読み、ASSIGNにする（`;` は含まない）" },
+  "処理": [
+    "名前の識別子を読む",
+    "次が `in` なら for-in の拒否として診断する",
+    "`=` を確認し、式を読む",
+    "名前と式を子に持つASSIGNを作る"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "ASSIGNノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "代入先の欠落": "代入先が識別子でない",
+    "`=` の欠落": "名前の後に `=` が無い",
+    "`in` の拒否": "`for (x in xs)` の形は使えない（for は3節形式のみ）"
+  },
+  "補足": ["範囲は名前から式の末尾まで。for の初期化と更新でも同じ形を使う"]
+}
+*/
+static FcAstNode *parse_assignment(Parser *p)
+{
+    FcAstNode *name;
+    FcAstNode *value;
+    FcAstNode *node;
+    FcSpan span;
+
+    name = parse_identifier(p, "代入先の名前が必要です");
+    if (name == NULL) {
+        return NULL;
+    }
+    if (token_is_word(p, "in")) {
+        set_error(p, p->current.span, "'in' による繰り返しは使えません（for は3節形式のみ）");
+        fc_ast_free(name);
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_ASSIGN, "代入に '=' が必要です")) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    value = parse_expression(p);
+    if (value == NULL) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    span = name->span;
+    span.end = value->span.end;
+    node = new_node(p, FC_AST_ASSIGN, span);
+    if (node == NULL) {
+        fc_ast_free(name);
+        fc_ast_free(value);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
+    if (add_child(p, node, name) != 0) {
+        fc_ast_free(value);
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, value) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_empty": "省略された for の節を、現在位置の幅0のEMPTYにする" },
+  "処理": ["現在の字句の開始位置を範囲の開始・終了に使い、EMPTYを作る"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "EMPTYノード。失敗時はNULL" }],
+  "副作用": { "p": "失敗時はfailedが1になる" },
+  "補足": ["字句は消費しない。省略された節の位置を後の検査で示せるようにする"]
+}
+*/
+static FcAstNode *parse_empty(Parser *p)
+{
+    FcSpan span;
+
+    span.start = p->current.span.start;
+    span.end = span.start;
+    return new_node(p, FC_AST_EMPTY, span);
+}
+
+/*
+{
+  "責務": { "parse_for_init": "for の初期化節（最大1文。省略可）を読む" },
+  "処理": [
+    "次が `;` なら省略としてEMPTYにする",
+    "const・var なら宣言の本体を読む（`;` は含まない）",
+    "それ以外は代入を読む"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "VAR_DECL・ASSIGN・EMPTYのどれか。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" }
+}
+*/
+static FcAstNode *parse_for_init(Parser *p)
+{
+    if (p->current.kind == FC_TOKEN_SEMICOLON) {
+        return parse_empty(p);
+    }
+    if (p->current.kind == FC_TOKEN_KW_CONST || p->current.kind == FC_TOKEN_KW_VAR) {
+        return parse_var_decl_body(p);
+    }
+    return parse_assignment(p);
+}
+
+/*
+{
+  "責務": { "parse_for_cond": "for の条件節（式。省略可）を読む" },
+  "処理": ["次が `;` なら省略としてEMPTYにする", "それ以外は式を読む"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "式またはEMPTYノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" }
+}
+*/
+static FcAstNode *parse_for_cond(Parser *p)
+{
+    if (p->current.kind == FC_TOKEN_SEMICOLON) {
+        return parse_empty(p);
+    }
+    return parse_expression(p);
+}
+
+/*
+{
+  "責務": { "parse_for_step": "for の更新節（最大1文の代入。省略可）を読む" },
+  "処理": ["次が `)` なら省略としてEMPTYにする", "それ以外は代入を読む"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "ASSIGNまたはEMPTYノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" }
+}
+*/
+static FcAstNode *parse_for_step(Parser *p)
+{
+    if (p->current.kind == FC_TOKEN_RPAREN) {
+        return parse_empty(p);
+    }
+    return parse_assignment(p);
+}
+
+/*
+{
+  "責務": { "parse_condition": "`( 式 )` の形の条件を読み、式のノードを返す" },
+  "処理": ["`(` を確認する", "式を読む", "`)` を確認する"],
+  "引数": {
+    "p": "解析状態",
+    "open_message": "`(` が無い時の説明文（if・while・switch で違う）"
+  },
+  "戻り値": [{ "FcAstNode *": "条件式のノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`(` の欠落": "open_message を使う", "`)` の欠落": "式の後に `)` が無い" }
+}
+*/
+static FcAstNode *parse_condition(Parser *p, const char *open_message)
+{
+    FcAstNode *cond;
+
+    if (!expect(p, FC_TOKEN_LPAREN, open_message)) {
+        return NULL;
+    }
+    cond = parse_expression(p);
+    if (cond == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_RPAREN, "条件式を閉じる ')' が必要です")) {
+        fc_ast_free(cond);
+        return NULL;
+    }
+    return cond;
+}
+
+/*
+{
+  "責務": { "set_end_to_last_child": "ノードの範囲の終わりを、最後の子の終わりに合わせる" },
+  "処理": ["子が1つもなければ何もしない", "最後の子の範囲の終わりを使う"],
+  "引数": { "node": "範囲を合わせるノード" },
+  "戻り値": [],
+  "副作用": { "node": "範囲の終わりが変わる" },
+  "補足": ["省略可能な子を持つIF・FOR・ARMでも、最後に読んだ部分で範囲を決める"]
+}
+*/
+static void set_end_to_last_child(FcAstNode *node)
+{
+    if (node->child_count > 0) {
+        node->span.end = node->children[node->child_count - 1]->span.end;
+    }
+}
+
+/*
+{
+  "責務": { "parse_if": "if・else if・else の列を読み、IFにする" },
+  "処理": [
+    "ifを消費し、`( 条件 )` と then の BLOCK を読む",
+    "else があれば、続く字句が if なら再帰的に IF、そうでなければ BLOCK を読む",
+    "子を持つIFを作る（省略された else は子を持たない）"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "IFノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`(` や `{` の欠落": "条件または本体の括弧が無い" },
+  "補足": ["`else if` は else の中の IF として構文化する。bool検査は後段で行う"]
+}
+*/
+static FcAstNode *parse_if(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+    FcAstNode *cond;
+    FcAstNode *then_block;
+    FcAstNode *otherwise;
+
+    advance(p); /* if */
+    node = new_node(p, FC_AST_IF, span);
+    if (node == NULL) {
+        return NULL;
+    }
+    cond = parse_condition(p, "if の後に '(' が必要です");
+    if (add_child(p, node, cond) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    then_block = parse_block(p);
+    if (add_child(p, node, then_block) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (p->current.kind == FC_TOKEN_KW_ELSE) {
+        advance(p); /* else */
+        if (p->current.kind == FC_TOKEN_KW_IF) {
+            otherwise = parse_if(p);
+        } else {
+            otherwise = parse_block(p);
+        }
+        if (add_child(p, node, otherwise) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+    }
+    set_end_to_last_child(node);
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_while": "while 文を読み、WHILEにする" },
+  "処理": ["whileを消費し、`( 条件 )` と BLOCK を読む", "条件と本体を子に持つWHILEを作る"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "WHILEノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`(` や `{` の欠落": "条件または本体の括弧が無い" }
+}
+*/
+static FcAstNode *parse_while(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+    FcAstNode *cond;
+    FcAstNode *body;
+
+    advance(p); /* while */
+    node = new_node(p, FC_AST_WHILE, span);
+    if (node == NULL) {
+        return NULL;
+    }
+    cond = parse_condition(p, "while の後に '(' が必要です");
+    if (add_child(p, node, cond) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    body = parse_block(p);
+    if (add_child(p, node, body) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    set_end_to_last_child(node);
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_for": "3節形式の for 文を読み、FORにする" },
+  "処理": [
+    "forを消費し、`(` を確認する",
+    "初期化・条件・更新を、`;` で区切りながら読む（各節は省略可能）",
+    "`)` を確認し、本体の BLOCK を読む",
+    "子を必ず4つ（初期化・条件・更新・本体）持つFORを作る。省略は EMPTY で表す"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "FORノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "`(` `;` `)` の欠落": "節の区切りや括弧が無い",
+    "`in` の拒否": "`for (x in xs)` は初期化の代入として読み、`in` を位置付きで拒否する"
+  },
+  "補足": ["`for (;;)` は3節すべてが省略された無限ループの形として受理する"]
+}
+*/
+static FcAstNode *parse_for(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+    FcAstNode *body;
+
+    advance(p); /* for */
+    node = new_node(p, FC_AST_FOR, span);
+    if (node == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_LPAREN, "for の後に '(' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, parse_for_init(p)) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_SEMICOLON, "for の初期化の後に ';' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, parse_for_cond(p)) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_SEMICOLON, "for の条件の後に ';' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, parse_for_step(p)) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_RPAREN, "for の節を閉じる ')' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    body = parse_block(p);
+    if (add_child(p, node, body) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    set_end_to_last_child(node);
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_switch_arm": "switch の case または default の1つを読む" },
+  "処理": [
+    "`default` なら BLOCK を読み、DEFAULTにする",
+    "`case` なら値の式と BLOCK を読み、CASEにする",
+    "それ以外は case か default が必要だと診断する"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "CASEまたはDEFAULTノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "case・default の欠落": "switch の中の先頭が case でも default でもない" },
+  "補足": ["case の値は `case 値 { ... }` の形で、`:` は使わない。重複や値の評価可能性は後段で検査する"]
+}
+*/
+static FcAstNode *parse_switch_arm(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *arm;
+
+    if (p->current.kind == FC_TOKEN_KW_DEFAULT) {
+        advance(p); /* default */
+        arm = new_node(p, FC_AST_DEFAULT, span);
+        if (arm == NULL) {
+            return NULL;
+        }
+        if (add_child(p, arm, parse_block(p)) != 0) {
+            fc_ast_free(arm);
+            return NULL;
+        }
+        set_end_to_last_child(arm);
+        return arm;
+    }
+    if (p->current.kind == FC_TOKEN_KW_CASE) {
+        advance(p); /* case */
+        arm = new_node(p, FC_AST_CASE, span);
+        if (arm == NULL) {
+            return NULL;
+        }
+        if (add_child(p, arm, parse_expression(p)) != 0) {
+            fc_ast_free(arm);
+            return NULL;
+        }
+        if (add_child(p, arm, parse_block(p)) != 0) {
+            fc_ast_free(arm);
+            return NULL;
+        }
+        set_end_to_last_child(arm);
+        return arm;
+    }
+    set_error(p, p->current.span, "switch の中は case または default が必要です");
+    return NULL;
+}
+
+/*
+{
+  "責務": { "parse_switch": "switch 文を読み、SWITCHにする" },
+  "処理": [
+    "switchを消費し、`( 対象 )` を読む",
+    "`{` の後、`}` まで case・default を読んで子に追加する",
+    "EOFに達したら `}` の欠落として診断する"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "SWITCHノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`}` の欠落": "EOFまで `}` が現れない" },
+  "補足": ["case が0個・default が無い switch も受理する（意味検査は後続）"]
+}
+*/
+static FcAstNode *parse_switch(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+
+    advance(p); /* switch */
+    node = new_node(p, FC_AST_SWITCH, span);
+    if (node == NULL) {
+        return NULL;
+    }
+    if (add_child(p, node, parse_condition(p, "switch の後に '(' が必要です")) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_LBRACE, "switch の後に '{' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    while (p->current.kind != FC_TOKEN_RBRACE) {
+        FcAstNode *arm;
+
+        if (p->current.kind == FC_TOKEN_EOF) {
+            set_error(p, p->current.span, "switchを閉じる '}' が必要です");
+            fc_ast_free(node);
+            return NULL;
+        }
+        arm = parse_switch_arm(p);
+        if (add_child(p, node, arm) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+    }
+    node->span.end = p->current.span.end;
+    advance(p); /* } */
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_jump": "break または continue の文を読み、`;` まで含めたノードにする" },
+  "処理": ["キーワードを消費する", "葉のノードを作る", "`;` を確認して範囲を広げる"],
+  "引数": {
+    "p": "解析状態",
+    "kind": "BREAK または CONTINUE"
+  },
+  "戻り値": [{ "FcAstNode *": "BREAKまたはCONTINUEノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`;` の欠落": "break や continue の後に `;` が無い" },
+  "補足": ["最内側ループへの作用や、ループの外かどうかは後段で検査する"]
+}
+*/
+static FcAstNode *parse_jump(Parser *p, FcAstKind kind)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+
+    advance(p); /* break / continue */
+    node = new_node(p, kind, span);
+    return finish_statement(p, node);
+}
+
+/*
+{
+  "責務": { "parse_statement": "ブロック内の文を1つ読む（return・変数宣言・代入・if・while・for・switch・break・continue）" },
   "処理": ["先頭の字句で文の種類を決める", "対応する解析に委ねる"],
   "引数": { "p": "解析状態" },
   "戻り値": [{ "FcAstNode *": "文のノード。失敗時はNULL" }],
   "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
-  "エラー": { "未対応の文": "式文などは後続のissueで扱うため、ここではエラーにする" }
+  "エラー": { "未対応の文": "式だけの文など、ここで扱わない文の種類はエラーにする" }
 }
 */
 static FcAstNode *parse_statement(Parser *p)
@@ -771,6 +1287,20 @@ static FcAstNode *parse_statement(Parser *p)
     case FC_TOKEN_KW_CONST:
     case FC_TOKEN_KW_VAR:
         return parse_var_decl(p);
+    case FC_TOKEN_KW_IF:
+        return parse_if(p);
+    case FC_TOKEN_KW_WHILE:
+        return parse_while(p);
+    case FC_TOKEN_KW_FOR:
+        return parse_for(p);
+    case FC_TOKEN_KW_SWITCH:
+        return parse_switch(p);
+    case FC_TOKEN_KW_BREAK:
+        return parse_jump(p, FC_AST_BREAK);
+    case FC_TOKEN_KW_CONTINUE:
+        return parse_jump(p, FC_AST_CONTINUE);
+    case FC_TOKEN_IDENT:
+        return finish_statement(p, parse_assignment(p));
     default:
         set_error(p, p->current.span, "文として解釈できません");
         return NULL;
