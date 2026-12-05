@@ -1,5 +1,7 @@
 #include "lexer.h"
 
+#include <string.h>
+
 /* 空白類（空白・tab・LF・CR）かどうかを判定する内部関数 */
 static int is_whitespace_byte(int byte)
 {
@@ -132,4 +134,153 @@ FcSpan fc_cursor_span_from(const FcCursor *cursor, FcPosition start)
     /* cursorがNULLなら開始位置だけの空範囲を返す */
     span.end = cursor != NULL ? cursor->position : start;
     return span;
+}
+
+/* 演算子・区切り記号の対応表。2文字の項目を先に並べ、先頭から一致したものを最長一致とする */
+static const struct {
+    const char *text;
+    FcTokenKind kind;
+} OPERATOR_TABLE[] = {
+    {"::", FC_TOKEN_DOUBLE_COLON},
+    {"->", FC_TOKEN_ARROW},
+    {"==", FC_TOKEN_EQ},
+    {"!=", FC_TOKEN_NE},
+    {"<=", FC_TOKEN_LE},
+    {">=", FC_TOKEN_GE},
+    {"&&", FC_TOKEN_AND_AND},
+    {"||", FC_TOKEN_OR_OR},
+    {"<<", FC_TOKEN_SHL},
+    {">>", FC_TOKEN_SHR},
+    {"(", FC_TOKEN_LPAREN},
+    {")", FC_TOKEN_RPAREN},
+    {"{", FC_TOKEN_LBRACE},
+    {"}", FC_TOKEN_RBRACE},
+    {"[", FC_TOKEN_LBRACKET},
+    {"]", FC_TOKEN_RBRACKET},
+    {";", FC_TOKEN_SEMICOLON},
+    {",", FC_TOKEN_COMMA},
+    {".", FC_TOKEN_DOT},
+    {":", FC_TOKEN_COLON},
+    {"=", FC_TOKEN_ASSIGN},
+    {"+", FC_TOKEN_PLUS},
+    {"-", FC_TOKEN_MINUS},
+    {"*", FC_TOKEN_STAR},
+    {"/", FC_TOKEN_SLASH},
+    {"%", FC_TOKEN_PERCENT},
+    {"<", FC_TOKEN_LT},
+    {">", FC_TOKEN_GT},
+    {"!", FC_TOKEN_BANG},
+    {"&", FC_TOKEN_AMP},
+    {"|", FC_TOKEN_PIPE},
+    {"^", FC_TOKEN_CARET},
+    {"~", FC_TOKEN_TILDE}
+};
+
+/* 現在位置から表の文字列が一致するかを判定し、一致した表の項目を返す内部関数（無ければNULL） */
+static const char *match_operator(const FcCursor *cursor, FcTokenKind *kind)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(OPERATOR_TABLE) / sizeof(OPERATOR_TABLE[0]); i++) {
+        const char *text = OPERATOR_TABLE[i].text;
+        size_t k;
+        int matched = 1;
+
+        /* 表の文字列の全byteが現在位置から続いているか確認する */
+        for (k = 0; text[k] != '\0'; k++) {
+            if (peek_ahead(cursor, k) != (unsigned char)text[k]) {
+                matched = 0;
+                break;
+            }
+        }
+        if (matched) {
+            *kind = OPERATOR_TABLE[i].kind;
+            return text;
+        }
+    }
+    return NULL;
+}
+
+void fc_lexer_next_token(FcCursor *cursor, FcToken *token)
+{
+    FcPosition start;
+    FcTokenKind kind = FC_TOKEN_ERROR;
+    const char *text;
+
+    if (cursor == NULL || token == NULL) {
+        return;
+    }
+
+    /* 字句の前の空白とコメントは捨てる */
+    fc_cursor_skip_trivia(cursor);
+    start = cursor->position;
+
+    if (fc_cursor_at_end(cursor)) {
+        token->kind = FC_TOKEN_EOF;
+        token->span = fc_cursor_span_from(cursor, start);
+        return;
+    }
+
+    if (fc_cursor_peek(cursor) == '"') {
+        /* 閉じ引用符が無ければ未終端としてERRORにする（改行の直前まで消費済み） */
+        kind = fc_cursor_skip_string_literal(cursor) == 1 ? FC_TOKEN_STRING : FC_TOKEN_ERROR;
+    } else if ((text = match_operator(cursor, &kind)) != NULL) {
+        size_t length = strlen(text);
+        size_t k;
+
+        /* 最長一致した文字列の全byteを消費する */
+        for (k = 0; k < length; k++) {
+            fc_cursor_advance(cursor);
+        }
+    } else {
+        /* 未対応の字句（識別子・数値・未知の記号）は1byteのERRORとして消費する */
+        fc_cursor_advance(cursor);
+        kind = FC_TOKEN_ERROR;
+    }
+
+    token->kind = kind;
+    token->span = fc_cursor_span_from(cursor, start);
+}
+
+const char *fc_token_kind_name(FcTokenKind kind)
+{
+    switch (kind) {
+    case FC_TOKEN_EOF: return "EOF";
+    case FC_TOKEN_ERROR: return "ERROR";
+    case FC_TOKEN_STRING: return "STRING";
+    case FC_TOKEN_LPAREN: return "LPAREN";
+    case FC_TOKEN_RPAREN: return "RPAREN";
+    case FC_TOKEN_LBRACE: return "LBRACE";
+    case FC_TOKEN_RBRACE: return "RBRACE";
+    case FC_TOKEN_LBRACKET: return "LBRACKET";
+    case FC_TOKEN_RBRACKET: return "RBRACKET";
+    case FC_TOKEN_SEMICOLON: return "SEMICOLON";
+    case FC_TOKEN_COMMA: return "COMMA";
+    case FC_TOKEN_DOT: return "DOT";
+    case FC_TOKEN_COLON: return "COLON";
+    case FC_TOKEN_DOUBLE_COLON: return "DOUBLE_COLON";
+    case FC_TOKEN_ASSIGN: return "ASSIGN";
+    case FC_TOKEN_ARROW: return "ARROW";
+    case FC_TOKEN_PLUS: return "PLUS";
+    case FC_TOKEN_MINUS: return "MINUS";
+    case FC_TOKEN_STAR: return "STAR";
+    case FC_TOKEN_SLASH: return "SLASH";
+    case FC_TOKEN_PERCENT: return "PERCENT";
+    case FC_TOKEN_EQ: return "EQ";
+    case FC_TOKEN_NE: return "NE";
+    case FC_TOKEN_LT: return "LT";
+    case FC_TOKEN_LE: return "LE";
+    case FC_TOKEN_GT: return "GT";
+    case FC_TOKEN_GE: return "GE";
+    case FC_TOKEN_AND_AND: return "AND_AND";
+    case FC_TOKEN_OR_OR: return "OR_OR";
+    case FC_TOKEN_BANG: return "BANG";
+    case FC_TOKEN_AMP: return "AMP";
+    case FC_TOKEN_PIPE: return "PIPE";
+    case FC_TOKEN_CARET: return "CARET";
+    case FC_TOKEN_TILDE: return "TILDE";
+    case FC_TOKEN_SHL: return "SHL";
+    case FC_TOKEN_SHR: return "SHR";
+    default: return "UNKNOWN";
+    }
 }

@@ -22,9 +22,13 @@ build/test_source: tests/test_source.c src/source.c src/source.h | build
 build/test_lexer: tests/test_lexer.c src/lexer.c src/lexer.h src/source.c src/source.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_lexer.c src/lexer.c src/source.c $(LDFLAGS) -o $@
 
-test: build/fastc build/test_source build/test_lexer
+build/test_tokens: tests/test_tokens.c src/lexer.c src/lexer.h src/source.c src/source.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_tokens.c src/lexer.c src/source.c $(LDFLAGS) -o $@
+
+test: build/fastc build/test_source build/test_lexer build/test_tokens
 	./build/test_source
 	./build/test_lexer
+	./build/test_tokens
 	$(PYTHON) -m unittest discover -s tests -p 'test_cli.py' -v
 
 clean:

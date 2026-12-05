@@ -190,4 +190,100 @@ void fc_cursor_skip_trivia(FcCursor *cursor);
 */
 FcSpan fc_cursor_span_from(const FcCursor *cursor, FcPosition start);
 
+/*
+{
+  "責務": { "FcTokenKind": "字句の種類を表す。区切り記号・演算子・文字列・終端・未認識を区別する" },
+  "補足": [
+    "複合演算子（`::` `->` `==` `!=` `<=` `>=` `&&` `||` `<<` `>>`）は最長一致で1つのtokenにする",
+    "識別子・数値は後続のissueで扱う。現時点ではERRORになる",
+    "コメントと空白はtokenにしない"
+  ]
+}
+*/
+typedef enum {
+    FC_TOKEN_EOF = 0,
+    FC_TOKEN_ERROR,
+    FC_TOKEN_STRING,
+    FC_TOKEN_LPAREN,
+    FC_TOKEN_RPAREN,
+    FC_TOKEN_LBRACE,
+    FC_TOKEN_RBRACE,
+    FC_TOKEN_LBRACKET,
+    FC_TOKEN_RBRACKET,
+    FC_TOKEN_SEMICOLON,
+    FC_TOKEN_COMMA,
+    FC_TOKEN_DOT,
+    FC_TOKEN_COLON,
+    FC_TOKEN_DOUBLE_COLON,
+    FC_TOKEN_ASSIGN,
+    FC_TOKEN_ARROW,
+    FC_TOKEN_PLUS,
+    FC_TOKEN_MINUS,
+    FC_TOKEN_STAR,
+    FC_TOKEN_SLASH,
+    FC_TOKEN_PERCENT,
+    FC_TOKEN_EQ,
+    FC_TOKEN_NE,
+    FC_TOKEN_LT,
+    FC_TOKEN_LE,
+    FC_TOKEN_GT,
+    FC_TOKEN_GE,
+    FC_TOKEN_AND_AND,
+    FC_TOKEN_OR_OR,
+    FC_TOKEN_BANG,
+    FC_TOKEN_AMP,
+    FC_TOKEN_PIPE,
+    FC_TOKEN_CARET,
+    FC_TOKEN_TILDE,
+    FC_TOKEN_SHL,
+    FC_TOKEN_SHR
+} FcTokenKind;
+
+/*
+{
+  "責務": { "FcToken": "1つの字句の種類と、ソース内の範囲を保持する" },
+  "フィールド": {
+    "kind": "字句の種類",
+    "span": "字句が占めるソース内の範囲（終端はFC_TOKEN_EOFでも空範囲として持つ）"
+  }
+}
+*/
+typedef struct {
+    FcTokenKind kind;
+    FcSpan span;
+} FcToken;
+
+/*
+{
+  "責務": { "fc_lexer_next_token": "cursorの現在位置から次の1字句を読み、tokenとして返す" },
+  "処理": [
+    "fc_cursor_skip_trivia で空白とコメントを読み飛ばす",
+    "終端ならFC_TOKEN_EOFを返す",
+    "`\"` なら fc_cursor_skip_string_literal で文字列を読む。未終端はFC_TOKEN_ERRORにする",
+    "複合演算子を含む演算子表から最長一致で種類を決め、そのbyte数だけ消費する",
+    "どれにも当たらない1byteはFC_TOKEN_ERRORとして消費する"
+  ],
+  "引数": {
+    "cursor": "読み進める対象。NULLなら何もしない（tokenも書き込まない）",
+    "token": "結果の書込み先。NULLなら何もしない（cursorも進めない）"
+  },
+  "戻り値": [],
+  "副作用": { "cursor": "字句と直前の空白・コメントを消費する", "token": "kindとspanを書き込む" },
+  "エラー": { "未認識の字句": "FC_TOKEN_ERRORとして返し、spanで位置を示す。解析は続行できる" },
+  "補足": ["tokenの範囲は字句の先頭から消費後の位置まで"]
+}
+*/
+void fc_lexer_next_token(FcCursor *cursor, FcToken *token);
+
+/*
+{
+  "責務": { "fc_token_kind_name": "字句の種類を診断・golden出力用の名前に変換する" },
+  "処理": ["kindに対応する固定の英大文字名を返す"],
+  "引数": { "kind": "変換する字句の種類。未知の値はUNKNOWNを返す" },
+  "戻り値": [{ "const char *": "字句の種類名。静的文字列で解放不要" }],
+  "補足": ["golden テストの出力形式として使う"]
+}
+*/
+const char *fc_token_kind_name(FcTokenKind kind);
+
 #endif
