@@ -4,8 +4,8 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror
 CPPFLAGS ?=
 LDFLAGS ?=
 
-APP_SOURCES = src/main.c src/driver.c src/source.c
-APP_HEADERS = src/driver.h src/source.h
+APP_SOURCES = src/main.c src/driver.c src/source.c src/lexer.c
+APP_HEADERS = src/driver.h src/source.h src/lexer.h
 
 .PHONY: all test clean
 all: build/fastc
@@ -19,8 +19,12 @@ build/fastc: $(APP_SOURCES) $(APP_HEADERS) | build
 build/test_source: tests/test_source.c src/source.c src/source.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_source.c src/source.c $(LDFLAGS) -o $@
 
-test: build/fastc build/test_source
+build/test_lexer: tests/test_lexer.c src/lexer.c src/lexer.h src/source.c src/source.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_lexer.c src/lexer.c src/source.c $(LDFLAGS) -o $@
+
+test: build/fastc build/test_source build/test_lexer
 	./build/test_source
+	./build/test_lexer
 	$(PYTHON) -m unittest discover -s tests -p 'test_cli.py' -v
 
 clean:
