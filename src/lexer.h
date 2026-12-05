@@ -195,7 +195,8 @@ FcSpan fc_cursor_span_from(const FcCursor *cursor, FcPosition start);
   "責務": { "FcTokenKind": "字句の種類を表す。区切り記号・演算子・文字列・終端・未認識を区別する" },
   "補足": [
     "複合演算子（`::` `->` `==` `!=` `<=` `>=` `&&` `||` `<<` `>>`）は最長一致で1つのtokenにする",
-    "識別子・数値は後続のissueで扱う。現時点ではERRORになる",
+    "識別子は英字かアンダースコアで始まり、英数字とアンダースコアが続く。予約語（fn/const/var/return）は専用の種類にする",
+    "整数は10進の数字列のみ。小数・進数・接尾辞は後続のissueで扱う",
     "コメントと空白はtokenにしない"
   ]
 }
@@ -236,7 +237,13 @@ typedef enum {
     FC_TOKEN_CARET,
     FC_TOKEN_TILDE,
     FC_TOKEN_SHL,
-    FC_TOKEN_SHR
+    FC_TOKEN_SHR,
+    FC_TOKEN_IDENT,
+    FC_TOKEN_INT,
+    FC_TOKEN_KW_FN,
+    FC_TOKEN_KW_CONST,
+    FC_TOKEN_KW_VAR,
+    FC_TOKEN_KW_RETURN
 } FcTokenKind;
 
 /*

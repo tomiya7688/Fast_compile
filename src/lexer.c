@@ -136,6 +136,40 @@ FcSpan fc_cursor_span_from(const FcCursor *cursor, FcPosition start)
     return span;
 }
 
+/* 英字・アンダースコアで始まるか（識別子の先頭）を判定する内部関数 */
+static int is_ident_start(int byte)
+{
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_';
+}
+
+/* 識別子の2文字目以降として使えるかを判定する内部関数 */
+static int is_ident_continue(int byte)
+{
+    return is_ident_start(byte) || (byte >= '0' && byte <= '9');
+}
+
+/* 語（識別子の候補）が予約語ならその種類を、そうでなければFC_TOKEN_IDENTを返す内部関数 */
+static FcTokenKind classify_word(const unsigned char *word, size_t length)
+{
+    static const struct {
+        const char *text;
+        FcTokenKind kind;
+    } KEYWORDS[] = {
+        {"fn", FC_TOKEN_KW_FN},
+        {"const", FC_TOKEN_KW_CONST},
+        {"var", FC_TOKEN_KW_VAR},
+        {"return", FC_TOKEN_KW_RETURN}
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(KEYWORDS) / sizeof(KEYWORDS[0]); i++) {
+        if (strlen(KEYWORDS[i].text) == length && memcmp(KEYWORDS[i].text, word, length) == 0) {
+            return KEYWORDS[i].kind;
+        }
+    }
+    return FC_TOKEN_IDENT;
+}
+
 /* 演算子・区切り記号の対応表。2文字の項目を先に並べ、先頭から一致したものを最長一致とする */
 static const struct {
     const char *text;
@@ -224,6 +258,22 @@ void fc_lexer_next_token(FcCursor *cursor, FcToken *token)
     if (fc_cursor_peek(cursor) == '"') {
         /* 閉じ引用符が無ければ未終端としてERRORにする（改行の直前まで消費済み） */
         kind = fc_cursor_skip_string_literal(cursor) == 1 ? FC_TOKEN_STRING : FC_TOKEN_ERROR;
+    } else if (is_ident_start(fc_cursor_peek(cursor))) {
+        /* 英字・_で始まり、英数字・_が続く間を1つの語として読む */
+        const unsigned char *word = cursor->data + cursor->position.offset;
+        size_t length = 0;
+
+        while (!fc_cursor_at_end(cursor) && is_ident_continue(fc_cursor_peek(cursor))) {
+            fc_cursor_advance(cursor);
+            length += 1;
+        }
+        kind = classify_word(word, length);
+    } else if (fc_cursor_peek(cursor) >= '0' && fc_cursor_peek(cursor) <= '9') {
+        /* 10進の数字列を1つの整数tokenとして読む */
+        while (!fc_cursor_at_end(cursor) && fc_cursor_peek(cursor) >= '0' && fc_cursor_peek(cursor) <= '9') {
+            fc_cursor_advance(cursor);
+        }
+        kind = FC_TOKEN_INT;
     } else if ((text = match_operator(cursor, &kind)) != NULL) {
         size_t length = strlen(text);
         size_t k;
@@ -233,7 +283,7 @@ void fc_lexer_next_token(FcCursor *cursor, FcToken *token)
             fc_cursor_advance(cursor);
         }
     } else {
-        /* 未対応の字句（識別子・数値・未知の記号）は1byteのERRORとして消費する */
+        /* 表にない記号は1byteのERRORとして消費する */
         fc_cursor_advance(cursor);
         kind = FC_TOKEN_ERROR;
     }
@@ -281,6 +331,12 @@ const char *fc_token_kind_name(FcTokenKind kind)
     case FC_TOKEN_TILDE: return "TILDE";
     case FC_TOKEN_SHL: return "SHL";
     case FC_TOKEN_SHR: return "SHR";
+    case FC_TOKEN_IDENT: return "IDENT";
+    case FC_TOKEN_INT: return "INT";
+    case FC_TOKEN_KW_FN: return "KW_FN";
+    case FC_TOKEN_KW_CONST: return "KW_CONST";
+    case FC_TOKEN_KW_VAR: return "KW_VAR";
+    case FC_TOKEN_KW_RETURN: return "KW_RETURN";
     default: return "UNKNOWN";
     }
 }

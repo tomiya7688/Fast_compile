@@ -1,0 +1,55 @@
+#ifndef FASTC_PARSER_H
+#define FASTC_PARSER_H
+
+#include "ast.h"
+#include "lexer.h"
+#include "source.h"
+
+/* 診断メッセージの最大長（終端のNULLを含む） */
+#define FC_DIAGNOSTIC_BYTES 160
+
+/*
+{
+  "責務": { "FcDiagnostic": "最初の構文エラーの位置と説明を保持する" },
+  "フィールド": {
+    "span": "エラーを指すソース内の範囲",
+    "message": "日本語の説明文。NUL終端"
+  },
+  "補足": ["パーサは最初のエラーで止まり、1つだけ報告する"]
+}
+*/
+typedef struct {
+    FcSpan span;
+    char message[FC_DIAGNOSTIC_BYTES];
+} FcDiagnostic;
+
+/*
+{
+  "責務": { "fc_parse": "ソース全体を今回の対象構文として解析し、PROGRAMのASTを返す" },
+  "処理": [
+    "字句を1つずつ読みながら、宣言（fn・const・var）の列として解析する",
+    "関数・ブロック・return・変数宣言を再帰的に解析する",
+    "最初のエラーで止まり、診断に位置と説明を書く"
+  ],
+  "引数": {
+    "source": "解析対象。NULLは無効",
+    "diagnostic": "エラー時の書込み先。NULLでも動くが、エラーの理由は分からなくなる"
+  },
+  "戻り値": [{ "FcAstNode *": "成功時はPROGRAMのルート。失敗時はNULLで、diagnosticにエラーを書く。解放はfc_ast_freeで行う" }],
+  "副作用": { "diagnostic": "失敗時に位置と説明を書き込む" },
+  "エラー": {
+    "宣言の欠落": "fn・const・var以外で始まる、または予期しない`}`がある",
+    "`;` の欠落": "return文・変数宣言の末尾に`;`が無い",
+    "`(` `)` `{` `}` の欠落": "引数リスト・ブロックの括弧が閉じていない",
+    "未対応の式": "式は単一の識別子か整数に限る（演算子式は後続のissue）"
+  },
+  "補足": [
+    "文法: `fn 名前 ( 引数 ) [ -> 型 ] ブロック`、`const|var 名前 [: 型] = 式 ;`、`return [式] ;`",
+    "引数は `void` または空、もしくは `名前: 型` をカンマで並べる",
+    "型は識別子1つ。型の合法性は判定しない"
+  ]
+}
+*/
+FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic);
+
+#endif

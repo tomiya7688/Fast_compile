@@ -1,0 +1,213 @@
+#include "parser.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* テスト失敗時に行番号と条件式を表示して終了するマクロ */
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "test_parser:%d: %s\n", __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+/* ASTダンプを受けるバッファの大きさ */
+#define DUMP_BYTES 4096
+
+/* 文字列を解析し、成功時のASTを返す。失敗時は診断を残してNULLを返す */
+static FcAstNode *parse_text(const char *text, FcDiagnostic *diagnostic)
+{
+    FcSource source = {(unsigned char *)text, strlen(text)};
+
+    return fc_parse(&source, diagnostic);
+}
+
+/* 正常な入力のASTが期待するダンプと一致し、解放できることを確認する */
+static int expect_dump(const char *text, const char *expected)
+{
+    FcDiagnostic diagnostic;
+    FcAstNode *program = parse_text(text, &diagnostic);
+    char buffer[DUMP_BYTES];
+
+    if (program == NULL) {
+        fprintf(stderr, "test_parser: \"%s\" failed: %s at %zu:%zu\n", text, diagnostic.message,
+            diagnostic.span.start.line, diagnostic.span.start.column);
+        return 1;
+    }
+    if (fc_ast_dump(program, buffer, sizeof(buffer)) != FC_AST_OK || strcmp(buffer, expected) != 0) {
+        fprintf(stderr, "test_parser: dump of \"%s\" differs:\n%s", text, buffer);
+        fc_ast_free(program);
+        return 1;
+    }
+    fc_ast_free(program);
+    return 0;
+}
+
+/* 不正な入力が期待する説明文と位置でエラーになることを確認する */
+static int expect_error(const char *text, const char *message, size_t line, size_t column)
+{
+    FcDiagnostic diagnostic;
+    FcAstNode *program = parse_text(text, &diagnostic);
+
+    if (program != NULL) {
+        fprintf(stderr, "test_parser: \"%s\" should fail\n", text);
+        fc_ast_free(program);
+        return 1;
+    }
+    if (strcmp(diagnostic.message, message) != 0
+        || diagnostic.span.start.line != line || diagnostic.span.start.column != column) {
+        fprintf(stderr, "test_parser: \"%s\" -> \"%s\" at %zu:%zu (expected \"%s\" at %zu:%zu)\n",
+            text, diagnostic.message, diagnostic.span.start.line, diagnostic.span.start.column,
+            message, line, column);
+        return 1;
+    }
+    return 0;
+}
+
+/* 最小の関数と、戻り値付きの関数がASTになることを確認する */
+static int test_minimal_functions(void)
+{
+    CHECK(expect_dump("fn main(void) { }",
+        "PROGRAM 1:1-1:18\n"
+        "  FUNCTION 1:1-1:18\n"
+        "    IDENT 1:4-1:8\n"
+        "    BLOCK 1:15-1:18\n") == 0);
+
+    CHECK(expect_dump("fn main(void) -> int { return 0; }",
+        "PROGRAM 1:1-1:35\n"
+        "  FUNCTION 1:1-1:35\n"
+        "    IDENT 1:4-1:8\n"
+        "    TYPE_REF 1:18-1:21\n"
+        "    BLOCK 1:22-1:35\n"
+        "      RETURN 1:24-1:33\n"
+        "        INT 1:31-1:32\n") == 0);
+    return 0;
+}
+
+/* 空の括弧と (void) はどちらも引数なしで、引数の列は順序を保つことを確認する */
+static int test_parameter_patterns(void)
+{
+    CHECK(expect_dump("fn work() { }",
+        "PROGRAM 1:1-1:14\n"
+        "  FUNCTION 1:1-1:14\n"
+        "    IDENT 1:4-1:8\n"
+        "    BLOCK 1:11-1:14\n") == 0);
+
+    CHECK(expect_dump("fn f(a: int, b: int) -> int { return a; }",
+        "PROGRAM 1:1-1:42\n"
+        "  FUNCTION 1:1-1:42\n"
+        "    IDENT 1:4-1:5\n"
+        "    PARAM 1:6-1:12\n"
+        "      IDENT 1:6-1:7\n"
+        "      TYPE_REF 1:9-1:12\n"
+        "    PARAM 1:14-1:20\n"
+        "      IDENT 1:14-1:15\n"
+        "      TYPE_REF 1:17-1:20\n"
+        "    TYPE_REF 1:25-1:28\n"
+        "    BLOCK 1:29-1:42\n"
+        "      RETURN 1:31-1:40\n"
+        "        IDENT 1:38-1:39\n") == 0);
+    return 0;
+}
+
+/* 変数宣言（トップレベルとブロック内）と空のreturnを確認する */
+static int test_declarations_and_statements(void)
+{
+    CHECK(expect_dump("const n = 10;",
+        "PROGRAM 1:1-1:14\n"
+        "  VAR_DECL 1:1-1:14\n"
+        "    IDENT 1:7-1:8\n"
+        "    INT 1:11-1:13\n") == 0);
+
+    CHECK(expect_dump("fn main(void) { var x: int = 1; return; }",
+        "PROGRAM 1:1-1:42\n"
+        "  FUNCTION 1:1-1:42\n"
+        "    IDENT 1:4-1:8\n"
+        "    BLOCK 1:15-1:42\n"
+        "      VAR_DECL 1:17-1:32\n"
+        "        IDENT 1:21-1:22\n"
+        "        TYPE_REF 1:24-1:27\n"
+        "        INT 1:30-1:31\n"
+        "      RETURN 1:33-1:40\n") == 0);
+    return 0;
+}
+
+/* 空入力は空のPROGRAMになる。字句の空白だけでも同じ */
+static int test_empty_program(void)
+{
+    CHECK(expect_dump("", "PROGRAM 1:1-1:1\n") == 0);
+    CHECK(expect_dump(" \n\t\n", "PROGRAM 1:1-3:1\n") == 0);
+    return 0;
+}
+
+/* 欠けた `;`・閉じ括弧・余分な `}` などを位置付きで拒否することを確認する */
+static int test_syntax_errors(void)
+{
+    /* return の式の後の ; が無い（} の位置を指す） */
+    CHECK(expect_error("fn main(void) { return 0 }", "';' が必要です", 1, 26) == 0);
+    /* 余分な } は宣言の位置で拒否する */
+    CHECK(expect_error("fn main(void) { } }", "予期しない '}' です", 1, 19) == 0);
+    /* 引数リストの ) が無い（{ の位置） */
+    CHECK(expect_error("fn main(void { }", "引数リストを閉じる ')' が必要です", 1, 14) == 0);
+    /* ブロックが閉じない（EOFの位置） */
+    CHECK(expect_error("fn main(void) { ", "ブロックを閉じる '}' が必要です", 1, 17) == 0);
+    /* 関数名が無い */
+    CHECK(expect_error("fn (void) { }", "関数名が必要です", 1, 4) == 0);
+    /* 変数宣言で = が無い */
+    CHECK(expect_error("const n 10;", "変数の初期化に '=' が必要です", 1, 9) == 0);
+    /* 引数の名前と型の間に : が無い */
+    CHECK(expect_error("fn f(a int) { }", "引数の型の前に ':' が必要です", 1, 8) == 0);
+    /* 引数の間に , が無い */
+    CHECK(expect_error("fn f(a: int b: int) { }", "引数リストを閉じる ')' が必要です", 1, 13) == 0);
+    /* 式として未対応の文（式文）は文として拒否する */
+    CHECK(expect_error("fn main(void) { 1 + 2; }", "文として解釈できません", 1, 17) == 0);
+    /* 演算子式は後続のissueで扱うため、return の中では ; が無いと報告する */
+    CHECK(expect_error("fn main(void) { return 1 + 2; }", "';' が必要です", 1, 26) == 0);
+    /* 解釈できない字句は位置付きで報告する */
+    CHECK(expect_error("@", "解釈できない字句です", 1, 1) == 0);
+    /* 宣言以外で始まる入力は宣言が必要だと報告する */
+    CHECK(expect_error("return 0;", "宣言（fn・const・var）が必要です", 1, 1) == 0);
+    return 0;
+}
+
+/* 最初のエラーだけが残り、NULL診断・NULLソースでも落ちないことを確認する */
+static int test_error_robustness(void)
+{
+    FcDiagnostic diagnostic;
+
+    CHECK(fc_parse(NULL, &diagnostic) == NULL);
+    CHECK(strcmp(diagnostic.message, "ソースがありません") == 0);
+
+    /* 診断がNULLでも、失敗時にNULLを返し落ちない */
+    {
+        FcSource source = {(unsigned char *)"fn (void) { }", 13};
+
+        CHECK(fc_parse(&source, NULL) == NULL);
+    }
+    return 0;
+}
+
+int main(void)
+{
+    if (test_minimal_functions() != 0) {
+        return 1;
+    }
+    if (test_parameter_patterns() != 0) {
+        return 1;
+    }
+    if (test_declarations_and_statements() != 0) {
+        return 1;
+    }
+    if (test_empty_program() != 0) {
+        return 1;
+    }
+    if (test_syntax_errors() != 0) {
+        return 1;
+    }
+    if (test_error_robustness() != 0) {
+        return 1;
+    }
+
+    puts("test_parser: ok");
+    return 0;
+}

@@ -4,8 +4,8 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror
 CPPFLAGS ?=
 LDFLAGS ?=
 
-APP_SOURCES = src/main.c src/driver.c src/source.c src/lexer.c src/ast.c
-APP_HEADERS = src/driver.h src/source.h src/lexer.h src/ast.h
+APP_SOURCES = src/main.c src/driver.c src/source.c src/lexer.c src/ast.c src/parser.c
+APP_HEADERS = src/driver.h src/source.h src/lexer.h src/ast.h src/parser.h
 
 .PHONY: all test clean
 all: build/fastc
@@ -28,11 +28,15 @@ build/test_tokens: tests/test_tokens.c src/lexer.c src/lexer.h src/source.c src/
 build/test_ast: tests/test_ast.c src/ast.c src/ast.h src/lexer.c src/lexer.h src/source.c src/source.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_ast.c src/ast.c src/lexer.c src/source.c $(LDFLAGS) -o $@
 
-test: build/fastc build/test_source build/test_lexer build/test_tokens build/test_ast
+build/test_parser: tests/test_parser.c src/parser.c src/parser.h src/ast.c src/ast.h src/lexer.c src/lexer.h src/source.c src/source.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_parser.c src/parser.c src/ast.c src/lexer.c src/source.c $(LDFLAGS) -o $@
+
+test: build/fastc build/test_source build/test_lexer build/test_tokens build/test_ast build/test_parser
 	./build/test_source
 	./build/test_lexer
 	./build/test_tokens
 	./build/test_ast
+	./build/test_parser
 	$(PYTHON) -m unittest discover -s tests -p 'test_cli.py' -v
 
 clean:

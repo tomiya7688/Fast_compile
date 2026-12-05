@@ -176,6 +176,23 @@ static int test_mixed_boundaries(void)
     return 0;
 }
 
+/* 識別子・予約語・整数が正しく分類され、語の途中の予約語は識別子のままであることを確認する */
+static int test_words_and_numbers(void)
+{
+    const FcTokenKind decl[] = {FC_TOKEN_KW_FN, FC_TOKEN_IDENT, FC_TOKEN_LPAREN, FC_TOKEN_IDENT, FC_TOKEN_RPAREN};
+    const FcTokenKind ret[] = {FC_TOKEN_KW_RETURN, FC_TOKEN_INT, FC_TOKEN_SEMICOLON};
+    const FcTokenKind prefixed[] = {FC_TOKEN_IDENT, FC_TOKEN_IDENT, FC_TOKEN_IDENT, FC_TOKEN_IDENT};
+    const FcTokenKind digits_then_word[] = {FC_TOKEN_INT, FC_TOKEN_IDENT};
+
+    CHECK(expect_kinds("fn main(void)", 13, decl, 5) == 0);
+    CHECK(expect_kinds("return 0;", 9, ret, 3) == 0);
+    /* 予約語の接頭辞・接尾辞は識別子になる */
+    CHECK(expect_kinds("fns constant var_ _x", 20, prefixed, 4) == 0);
+    /* 数字で始まる語は整数の後に識別子が続く（小数・接尾辞は未対応） */
+    CHECK(expect_kinds("12ab", 4, digits_then_word, 2) == 0);
+    return 0;
+}
+
 /* NULL引数で落ちず、終端は何度呼んでもEOFのままであることを確認する */
 static int test_null_and_repeated_eof(void)
 {
@@ -228,6 +245,9 @@ int main(int argc, char **argv)
         return 1;
     }
     if (test_mixed_boundaries() != 0) {
+        return 1;
+    }
+    if (test_words_and_numbers() != 0) {
         return 1;
     }
     if (test_null_and_repeated_eof() != 0) {
