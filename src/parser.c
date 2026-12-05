@@ -311,6 +311,293 @@ static FcAstNode *parse_primary(Parser *p)
 
 /*
 {
+  "責務": { "build_assign": "代入先の名前と値から、ASSIGNノードを作る" },
+  "処理": ["範囲を名前から値の末尾までにする", "名前と値を子に持つASSIGNを作る"],
+  "引数": {
+    "p": "解析状態",
+    "name": "代入先のIDENT。所有を受け取る",
+    "value": "代入する式。所有を受け取る"
+  },
+  "戻り値": [{ "FcAstNode *": "ASSIGNノード。失敗時はNULL（両方とも解放済み）" }],
+  "副作用": { "p": "失敗時はfailedが1になる" }
+}
+*/
+static FcAstNode *build_assign(Parser *p, FcAstNode *name, FcAstNode *value)
+{
+    FcSpan span = name->span;
+    FcAstNode *node;
+
+    span.end = value->span.end;
+    node = new_node(p, FC_AST_ASSIGN, span);
+    if (node == NULL) {
+        fc_ast_free(name);
+        fc_ast_free(value);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
+    if (add_child(p, node, name) != 0) {
+        fc_ast_free(value);
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, value) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "is_name_chain": "式が `名前` または `名前.名前...` の形（値のメンバーを含まない名前の列）か調べる" },
+  "処理": [
+    "IDENTなら真",
+    "MEMBERなら左の式が名前の列かどうかを調べる（右は必ずIDENT）",
+    "それ以外は偽"
+  ],
+  "引数": { "node": "調べる式" },
+  "戻り値": [{ "int": "名前の列なら1、それ以外は0" }],
+  "副作用": { "なし": "状態を変えない" }
+}
+*/
+static int is_name_chain(const FcAstNode *node)
+{
+    if (node->kind == FC_AST_IDENT) {
+        return 1;
+    }
+    if (node->kind == FC_AST_MEMBER) {
+        return is_name_chain(node->children[0]);
+    }
+    return 0;
+}
+
+/*
+{
+  "責務": { "flatten_name_chain": "名前の列を左から順のIDENTの列としてpathへ移す" },
+  "処理": [
+    "IDENTならpathの末尾に移す",
+    "MEMBERなら殻を外して左を先に移し、右の名前を後に移す"
+  ],
+  "引数": {
+    "path": "移し先のMODULE_PATH",
+    "node": "移す名前の列。所有を受け取る"
+  },
+  "戻り値": [{ "int": "成功は0、メモリ不足は1（nodeは解放済み）" }],
+  "副作用": { "path": "子が増える", "node": "移した後は解放される" }
+}
+*/
+static int flatten_name_chain(FcAstNode *path, FcAstNode *node)
+{
+    FcAstNode *object;
+    FcAstNode *name;
+
+    if (node->kind == FC_AST_IDENT) {
+        if (fc_ast_add_child(path, node) != FC_AST_OK) {
+            fc_ast_free(node);
+            return 1;
+        }
+        return 0;
+    }
+    /* 子を先に取り出してから殻だけ解放する（子の二重解放を防ぐ） */
+    object = node->children[0];
+    name = node->children[1];
+    node->child_count = 0;
+    fc_ast_free(node);
+    if (flatten_name_chain(path, object) != 0) {
+        fc_ast_free(name);
+        return 1;
+    }
+    if (fc_ast_add_child(path, name) != FC_AST_OK) {
+        fc_ast_free(name);
+        return 1;
+    }
+    return 0;
+}
+
+/*
+{
+  "責務": { "parse_call": "呼び出し `式(引数, ...)` を読み、CALLにする" },
+  "処理": [
+    "`(` を消費し、`)` の手前まで式をカンマ区切りで読む",
+    "`)` を確認する",
+    "呼び出す式と引数を子に持つCALLを作る"
+  ],
+  "引数": {
+    "p": "解析状態",
+    "callee": "呼び出す式。所有を受け取る"
+  },
+  "戻り値": [{ "FcAstNode *": "CALLノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "`)` の欠落": "引数リストが閉じていない" }
+}
+*/
+static FcAstNode *parse_call(Parser *p, FcAstNode *callee)
+{
+    FcSpan span = callee->span;
+    FcAstNode *node;
+
+    advance(p); /* ( */
+    node = new_node(p, FC_AST_CALL, span);
+    if (node == NULL) {
+        fc_ast_free(callee);
+        return NULL;
+    }
+    if (add_child(p, node, callee) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (p->current.kind != FC_TOKEN_RPAREN) {
+        for (;;) {
+            if (add_child(p, node, parse_expression(p)) != 0) {
+                fc_ast_free(node);
+                return NULL;
+            }
+            if (p->current.kind != FC_TOKEN_COMMA) {
+                break;
+            }
+            advance(p); /* , */
+        }
+    }
+    node->span.end = p->current.span.end;
+    if (!expect(p, FC_TOKEN_RPAREN, "引数リストを閉じる ')' が必要です")) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_qualified": "`package.file::symbol` の参照を読み、QUALIFIEDにする" },
+  "処理": [
+    "`::` の前が名前の列（IDENTと `.` だけ）か確認する",
+    "名前の列を MODULE_PATH に移す",
+    "`::` の後のシンボル名を読み、QUALIFIEDを作る"
+  ],
+  "引数": {
+    "p": "解析状態",
+    "left": "`::` の前の式。所有を受け取る"
+  },
+  "戻り値": [{ "FcAstNode *": "QUALIFIEDノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "`::` の前が不正": "名前の列でない式（括弧や呼び出しを含む）の後に `::` が来た",
+    "シンボルの欠落": "`::` の後に識別子が無い"
+  }
+}
+*/
+static FcAstNode *parse_qualified(Parser *p, FcAstNode *left)
+{
+    FcSpan span = left->span;
+    FcAstNode *path;
+    FcAstNode *symbol;
+    FcAstNode *node;
+
+    if (!is_name_chain(left)) {
+        set_error(p, p->current.span, "'::' の前は package.file の名前だけです");
+        fc_ast_free(left);
+        return NULL;
+    }
+    advance(p); /* :: */
+    path = new_node(p, FC_AST_MODULE_PATH, span);
+    if (path == NULL) {
+        fc_ast_free(left);
+        return NULL;
+    }
+    if (flatten_name_chain(path, left) != 0) {
+        set_error(p, span, "メモリが足りません");
+        fc_ast_free(path);
+        return NULL;
+    }
+    symbol = parse_identifier(p, "'::' の後にシンボル名が必要です");
+    if (symbol == NULL) {
+        fc_ast_free(path);
+        return NULL;
+    }
+    span = path->span;
+    span.end = symbol->span.end;
+    node = new_node(p, FC_AST_QUALIFIED, span);
+    if (node == NULL) {
+        fc_ast_free(path);
+        fc_ast_free(symbol);
+        return NULL;
+    }
+    if (add_child(p, node, path) != 0) {
+        fc_ast_free(symbol);
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, symbol) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_postfix": "一次式の後ろに続く `.メンバー`・`::シンボル`・`(引数)` を左から読む" },
+  "処理": [
+    "`.` なら名前を読み、MEMBERで包む",
+    "`::` なら parse_qualified で包む",
+    "`(` なら parse_call で包む",
+    "それ以外が来たら止める"
+  ],
+  "引数": {
+    "p": "解析状態",
+    "left": "直前までに読んだ式。所有を受け取る（NULLなら何もしない）"
+  },
+  "戻り値": [{ "FcAstNode *": "式のノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "メンバー名の欠落": "`.` の後に識別子が無い" },
+  "補足": ["値の `.` と package の `::` は、名前の列かどうかで後から区別する（同じ字句列から木を作る）"]
+}
+*/
+static FcAstNode *parse_postfix(Parser *p, FcAstNode *left)
+{
+    FcAstNode *name;
+    FcAstNode *node;
+    FcSpan span;
+
+    while (left != NULL) {
+        if (p->current.kind == FC_TOKEN_DOT) {
+            advance(p); /* . */
+            name = parse_identifier(p, "メンバー名が必要です");
+            if (name == NULL) {
+                fc_ast_free(left);
+                return NULL;
+            }
+            span = left->span;
+            span.end = name->span.end;
+            node = new_node(p, FC_AST_MEMBER, span);
+            if (node == NULL) {
+                fc_ast_free(left);
+                fc_ast_free(name);
+                return NULL;
+            }
+            if (add_child(p, node, left) != 0) {
+                fc_ast_free(name);
+                fc_ast_free(node);
+                return NULL;
+            }
+            if (add_child(p, node, name) != 0) {
+                fc_ast_free(node);
+                return NULL;
+            }
+            left = node;
+        } else if (p->current.kind == FC_TOKEN_DOUBLE_COLON) {
+            left = parse_qualified(p, left);
+        } else if (p->current.kind == FC_TOKEN_LPAREN) {
+            left = parse_call(p, left);
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+/*
+{
   "責務": { "parse_unary": "単項演算子（! ~ + -）を読み、括弧・単項の式にする" },
   "処理": [
     "単項演算子でなければparse_primaryに任せる",
@@ -331,7 +618,7 @@ static FcAstNode *parse_unary(Parser *p)
 
     if (p->current.kind != FC_TOKEN_BANG && p->current.kind != FC_TOKEN_TILDE
         && p->current.kind != FC_TOKEN_MINUS && p->current.kind != FC_TOKEN_PLUS) {
-        return parse_primary(p);
+        return parse_postfix(p, parse_primary(p));
     }
 
     op = new_node(p, FC_AST_OPERATOR, span);
@@ -815,8 +1102,6 @@ static FcAstNode *parse_assignment(Parser *p)
 {
     FcAstNode *name;
     FcAstNode *value;
-    FcAstNode *node;
-    FcSpan span;
 
     name = parse_identifier(p, "代入先の名前が必要です");
     if (name == NULL) {
@@ -836,25 +1121,7 @@ static FcAstNode *parse_assignment(Parser *p)
         fc_ast_free(name);
         return NULL;
     }
-    span = name->span;
-    span.end = value->span.end;
-    node = new_node(p, FC_AST_ASSIGN, span);
-    if (node == NULL) {
-        fc_ast_free(name);
-        fc_ast_free(value);
-        return NULL;
-    }
-    /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
-    if (add_child(p, node, name) != 0) {
-        fc_ast_free(value);
-        fc_ast_free(node);
-        return NULL;
-    }
-    if (add_child(p, node, value) != 0) {
-        fc_ast_free(node);
-        return NULL;
-    }
-    return node;
+    return build_assign(p, name, value);
 }
 
 /*
@@ -1271,6 +1538,126 @@ static FcAstNode *parse_jump(Parser *p, FcAstKind kind)
 
 /*
 {
+  "責務": { "parse_simple_statement": "名前で始まる文を読み、代入文か式文にする（`;` まで含む）" },
+  "処理": [
+    "式を1つ読む",
+    "次が `=` なら、式が名前の時だけ代入文にする（右辺を読み、`;` を確認）",
+    "次が `=` でなく、式がメンバーの列の途中で名前が続くなら `::` の欠落として診断する",
+    "それ以外は式文にする（`;` を確認）"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "ASSIGNまたはEXPR_STMTノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "代入先が名前でない": "`=` の左が名前だけでない（例: `a.b = 1`）",
+    "`::` の欠落": "`server.post letter();` のように、パッケージ参照の後に名前が続く",
+    "`;` の欠落": "文の末尾に `;` が無い"
+  }
+}
+*/
+static FcAstNode *parse_simple_statement(Parser *p)
+{
+    FcAstNode *expr = parse_expression(p);
+    FcAstNode *value;
+    FcAstNode *node;
+
+    if (expr == NULL) {
+        return NULL;
+    }
+    if (p->current.kind == FC_TOKEN_ASSIGN) {
+        if (expr->kind != FC_AST_IDENT) {
+            set_error(p, p->current.span, "代入先は名前だけです");
+            fc_ast_free(expr);
+            return NULL;
+        }
+        advance(p); /* = */
+        value = parse_expression(p);
+        if (value == NULL) {
+            fc_ast_free(expr);
+            return NULL;
+        }
+        return finish_statement(p, build_assign(p, expr, value));
+    }
+    if (p->current.kind == FC_TOKEN_IDENT && expr->kind == FC_AST_MEMBER) {
+        set_error(p, p->current.span, "パッケージ参照には '::' が必要です（package.file::symbol）");
+        fc_ast_free(expr);
+        return NULL;
+    }
+    node = new_node(p, FC_AST_EXPR_STMT, expr->span);
+    if (node == NULL) {
+        fc_ast_free(expr);
+        return NULL;
+    }
+    if (add_child(p, node, expr) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return finish_statement(p, node);
+}
+
+/*
+{
+  "責務": { "parse_import": "import 宣言を読み、IMPORTにする" },
+  "処理": [
+    "importを消費し、`名前 ( . 名前 )*` のパスを MODULE_PATH にする",
+    "次が `as` なら別名の IDENT を読む",
+    "`;` を確認する"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "IMPORTノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "名前の欠落": "import の後や `.` の後に識別子が無い",
+    "`;` の欠落": "import 文の末尾に `;` が無い"
+  },
+  "補足": ["import の解決や参照可否は後段で扱う。ここでは構文だけを見る"]
+}
+*/
+static FcAstNode *parse_import(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *node;
+    FcAstNode *path;
+    FcAstNode *segment;
+    FcAstNode *alias;
+
+    advance(p); /* import */
+    node = new_node(p, FC_AST_IMPORT, span);
+    if (node == NULL) {
+        return NULL;
+    }
+    path = new_node(p, FC_AST_MODULE_PATH, p->current.span);
+    if (add_child(p, node, path) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    segment = parse_identifier(p, "import する名前が必要です");
+    if (add_child(p, path, segment) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    while (p->current.kind == FC_TOKEN_DOT) {
+        advance(p); /* . */
+        segment = parse_identifier(p, "import パスの名前が必要です");
+        if (add_child(p, path, segment) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+    }
+    set_end_to_last_child(path);
+    if (token_is_word(p, "as")) {
+        advance(p); /* as */
+        alias = parse_identifier(p, "as の後に別名が必要です");
+        if (add_child(p, node, alias) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+    }
+    return finish_statement(p, node);
+}
+
+/*
+{
   "責務": { "parse_statement": "ブロック内の文を1つ読む（return・変数宣言・代入・if・while・for・switch・break・continue）" },
   "処理": ["先頭の字句で文の種類を決める", "対応する解析に委ねる"],
   "引数": { "p": "解析状態" },
@@ -1300,7 +1687,7 @@ static FcAstNode *parse_statement(Parser *p)
     case FC_TOKEN_KW_CONTINUE:
         return parse_jump(p, FC_AST_CONTINUE);
     case FC_TOKEN_IDENT:
-        return finish_statement(p, parse_assignment(p));
+        return parse_simple_statement(p);
     default:
         set_error(p, p->current.span, "文として解釈できません");
         return NULL;
@@ -1653,6 +2040,8 @@ FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic)
             item = parse_struct(&p);
         } else if (p.current.kind == FC_TOKEN_KW_ENUM) {
             item = parse_enum(&p);
+        } else if (p.current.kind == FC_TOKEN_KW_IMPORT) {
+            item = parse_import(&p);
         } else if (p.current.kind == FC_TOKEN_KW_CONST || p.current.kind == FC_TOKEN_KW_VAR) {
             item = parse_var_decl(&p);
         } else if (p.current.kind == FC_TOKEN_RBRACE) {

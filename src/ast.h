@@ -44,7 +44,13 @@ typedef enum {
     "SWITCH: 子は対象の式と CASE・DEFAULT の列",
     "CASE: 子は値の式と BLOCK の順",
     "DEFAULT: 子は BLOCK のみ",
-    "BREAK / CONTINUE: 子を持たない葉ノード。キーワードと `;` の範囲を持つ"
+    "BREAK / CONTINUE: 子を持たない葉ノード。キーワードと `;` の範囲を持つ",
+    "IMPORT: 子は MODULE_PATH と、省略可能な別名の IDENT の順。範囲は import から `;` まで",
+    "MODULE_PATH: 子は IDENT の列（package の段とfile名。左から順）",
+    "QUALIFIED: 子は MODULE_PATH と IDENT（シンボル名）の順。`package.file::symbol` の形",
+    "MEMBER: 子は左の式と IDENT（メンバー名）の順。値の `.` を表す",
+    "CALL: 子は呼び出す式と、引数の式の列",
+    "EXPR_STMT: 子は式1つ。式だけの文（`;` で終わる）"
   ]
 }
 */
@@ -75,7 +81,13 @@ typedef enum {
     FC_AST_CASE,
     FC_AST_DEFAULT,
     FC_AST_BREAK,
-    FC_AST_CONTINUE
+    FC_AST_CONTINUE,
+    FC_AST_IMPORT,
+    FC_AST_MODULE_PATH,
+    FC_AST_QUALIFIED,
+    FC_AST_MEMBER,
+    FC_AST_CALL,
+    FC_AST_EXPR_STMT
 } FcAstKind;
 
 /*

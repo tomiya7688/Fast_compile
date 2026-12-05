@@ -471,8 +471,82 @@ static int test_control_flow_errors(void)
     CHECK(expect_error("fn f(void) { switch (x) { 1 { } } }", "switch の中は case または default が必要です", 1, 27) == 0);
     CHECK(expect_error("fn f(void) { break }", "';' が必要です", 1, 20) == 0);
     CHECK(expect_error("fn f(void) { x = ; }", "式が必要です", 1, 18) == 0);
-    CHECK(expect_error("fn f(void) { x 1; }", "代入に '=' が必要です", 1, 16) == 0);
+    CHECK(expect_error("fn f(void) { x 1; }", "';' が必要です", 1, 16) == 0);
     CHECK(expect_error("fn f(void) { for (i = 0 i < 3; ) { } }", "for の初期化の後に ';' が必要です", 1, 25) == 0);
+    return 0;
+}
+
+/* import・package.file::symbol・メンバー参照・呼び出しの形を確認する */
+static int test_import_and_qualified(void)
+{
+    CHECK(expect_dump("import server;",
+        "PROGRAM 1:1-1:15\n"
+        "  IMPORT 1:1-1:15\n"
+        "    MODULE_PATH 1:8-1:14\n"
+        "      IDENT 1:8-1:14\n") == 0);
+    CHECK(expect_dump("import graphics as gfx;",
+        "PROGRAM 1:1-1:24\n"
+        "  IMPORT 1:1-1:24\n"
+        "    MODULE_PATH 1:8-1:16\n"
+        "      IDENT 1:8-1:16\n"
+        "    IDENT 1:20-1:23\n") == 0);
+    CHECK(expect_dump("import server.admin;",
+        "PROGRAM 1:1-1:21\n"
+        "  IMPORT 1:1-1:21\n"
+        "    MODULE_PATH 1:8-1:20\n"
+        "      IDENT 1:8-1:14\n"
+        "      IDENT 1:15-1:20\n") == 0);
+    CHECK(expect_dump("fn f(void) { server.post::letter(); }",
+        "PROGRAM 1:1-1:38\n"
+        "  FUNCTION 1:1-1:38\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:38\n"
+        "      EXPR_STMT 1:14-1:36\n"
+        "        CALL 1:14-1:35\n"
+        "          QUALIFIED 1:14-1:33\n"
+        "            MODULE_PATH 1:14-1:25\n"
+        "              IDENT 1:14-1:20\n"
+        "              IDENT 1:21-1:25\n"
+        "            IDENT 1:27-1:33\n") == 0);
+    CHECK(expect_dump("fn f(void) { server.admin.user::create(); }",
+        "PROGRAM 1:1-1:44\n"
+        "  FUNCTION 1:1-1:44\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:44\n"
+        "      EXPR_STMT 1:14-1:42\n"
+        "        CALL 1:14-1:41\n"
+        "          QUALIFIED 1:14-1:39\n"
+        "            MODULE_PATH 1:14-1:31\n"
+        "              IDENT 1:14-1:20\n"
+        "              IDENT 1:21-1:26\n"
+        "              IDENT 1:27-1:31\n"
+        "            IDENT 1:33-1:39\n") == 0);
+    CHECK(expect_dump("fn f(void) { x = graphics.config::settings.resolution; }",
+        "PROGRAM 1:1-1:57\n"
+        "  FUNCTION 1:1-1:57\n"
+        "    IDENT 1:4-1:5\n"
+        "    BLOCK 1:12-1:57\n"
+        "      ASSIGN 1:14-1:55\n"
+        "        IDENT 1:14-1:15\n"
+        "        MEMBER 1:18-1:54\n"
+        "          QUALIFIED 1:18-1:43\n"
+        "            MODULE_PATH 1:18-1:33\n"
+        "              IDENT 1:18-1:26\n"
+        "              IDENT 1:27-1:33\n"
+        "            IDENT 1:35-1:43\n"
+        "          IDENT 1:44-1:54\n") == 0);
+    return 0;
+}
+
+/* import・修飾参照・呼び出しの構文エラーを位置付きで拒否することを確認する */
+static int test_import_and_qualified_errors(void)
+{
+    CHECK(expect_error("import server", "';' が必要です", 1, 14) == 0);
+    CHECK(expect_error("fn f(void) { server.post letter(); }", "パッケージ参照には '::' が必要です（package.file::symbol）", 1, 26) == 0);
+    CHECK(expect_error("fn f(void) { a.b::; }", "'::' の後にシンボル名が必要です", 1, 19) == 0);
+    CHECK(expect_error("fn f(void) { f(1 2); }", "引数リストを閉じる ')' が必要です", 1, 18) == 0);
+    CHECK(expect_error("fn f(void) { f()::x; }", "'::' の前は package.file の名前だけです", 1, 17) == 0);
+    CHECK(expect_error("import a.;", "import パスの名前が必要です", 1, 10) == 0);
     return 0;
 }
 
@@ -529,6 +603,12 @@ int main(void)
         return 1;
     }
     if (test_control_flow_errors() != 0) {
+        return 1;
+    }
+    if (test_import_and_qualified() != 0) {
+        return 1;
+    }
+    if (test_import_and_qualified_errors() != 0) {
         return 1;
     }
     if (test_error_robustness() != 0) {

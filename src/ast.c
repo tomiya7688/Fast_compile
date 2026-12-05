@@ -170,6 +170,12 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_DEFAULT: return "DEFAULT";
     case FC_AST_BREAK: return "BREAK";
     case FC_AST_CONTINUE: return "CONTINUE";
+    case FC_AST_IMPORT: return "IMPORT";
+    case FC_AST_MODULE_PATH: return "MODULE_PATH";
+    case FC_AST_QUALIFIED: return "QUALIFIED";
+    case FC_AST_MEMBER: return "MEMBER";
+    case FC_AST_CALL: return "CALL";
+    case FC_AST_EXPR_STMT: return "EXPR_STMT";
     default: return "UNKNOWN";
     }
 }
