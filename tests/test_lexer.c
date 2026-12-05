@@ -175,8 +175,126 @@ static int test_null_arguments(void)
     return 0;
 }
 
+/* 行末コメントは改行の直前で止まり、次の行の字句が読めることを確認する */
+static int test_line_comments(void)
+{
+    FcSource source = SOURCE_OF("x // c\n// all\ny");
+    FcCursor cursor;
+
+    fc_cursor_init(&cursor, &source);
+    fc_cursor_advance(&cursor);
+    fc_cursor_skip_trivia(&cursor);
+    /* 行末コメントと次行の全体コメントを飛ばし、'y' は3行目の先頭 */
+    CHECK(fc_cursor_peek(&cursor) == 'y');
+    CHECK(same_position(cursor.position, 14, 3, 1));
+    return 0;
+}
+
+/* EOFまでのコメントは終端まで読み飛ばされ、CRLFの後の字句も正しい位置になることを確認する */
+static int test_comment_at_eof_and_crlf(void)
+{
+    FcSource eof = SOURCE_OF("a // tail");
+    FcSource crlf = SOURCE_OF("// c\r\nb");
+    FcCursor cursor;
+
+    fc_cursor_init(&cursor, &eof);
+    fc_cursor_advance(&cursor);
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_at_end(&cursor));
+    CHECK(same_position(cursor.position, 9, 1, 10));
+
+    fc_cursor_init(&cursor, &crlf);
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_peek(&cursor) == 'b');
+    CHECK(same_position(cursor.position, 6, 2, 1));
+    return 0;
+}
+
+/* 単独の `/` は除算として残り、コメントとして消えないことを確認する */
+static int test_lone_slash(void)
+{
+    FcSource source = SOURCE_OF("/ 2 /");
+    FcCursor cursor;
+
+    fc_cursor_init(&cursor, &source);
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_peek(&cursor) == '/');
+    CHECK(same_position(cursor.position, 0, 1, 1));
+    CHECK(fc_cursor_skip_line_comment(&cursor) == 0);
+    CHECK(same_position(cursor.position, 0, 1, 1));
+
+    fc_cursor_advance(&cursor);
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_peek(&cursor) == '2');
+    fc_cursor_advance(&cursor);
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_peek(&cursor) == '/');
+    fc_cursor_advance(&cursor);
+    /* 末尾の単独 `/` の後はEOF */
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_at_end(&cursor));
+    return 0;
+}
+
+/* 文字列内の `//` はコメントにならず、文字列全体が1つの字句として消費されることを確認する */
+static int test_string_protects_double_slash(void)
+{
+    FcSource source = SOURCE_OF("\"a//b\" // real");
+    FcCursor cursor;
+
+    fc_cursor_init(&cursor, &source);
+    /* 字句の先頭が引用符なので、trivia処理は何もしない */
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(same_position(cursor.position, 0, 1, 1));
+    CHECK(fc_cursor_skip_string_literal(&cursor) == 1);
+    CHECK(same_position(cursor.position, 6, 1, 7));
+
+    fc_cursor_skip_trivia(&cursor);
+    CHECK(fc_cursor_at_end(&cursor));
+    return 0;
+}
+
+/* 未終端の文字列は改行の直前で止まり、改行を消費しないことを確認する */
+static int test_unterminated_string(void)
+{
+    FcSource source = SOURCE_OF("\"abc\nx");
+    FcSource eof = SOURCE_OF("\"abc");
+    FcCursor cursor;
+
+    fc_cursor_init(&cursor, &source);
+    CHECK(fc_cursor_skip_string_literal(&cursor) == -1);
+    CHECK(fc_cursor_peek(&cursor) == '\n');
+    CHECK(same_position(cursor.position, 4, 1, 5));
+
+    fc_cursor_init(&cursor, &eof);
+    CHECK(fc_cursor_skip_string_literal(&cursor) == -1);
+    CHECK(fc_cursor_at_end(&cursor));
+
+    /* 引用符で始まらない位置では何もしない */
+    fc_cursor_init(&cursor, &source);
+    fc_cursor_advance(&cursor);
+    CHECK(fc_cursor_skip_string_literal(&cursor) == 0);
+    CHECK(same_position(cursor.position, 1, 1, 2));
+    return 0;
+}
+
 int main(void)
 {
+    if (test_line_comments() != 0) {
+        return 1;
+    }
+    if (test_comment_at_eof_and_crlf() != 0) {
+        return 1;
+    }
+    if (test_lone_slash() != 0) {
+        return 1;
+    }
+    if (test_string_protects_double_slash() != 0) {
+        return 1;
+    }
+    if (test_unterminated_string() != 0) {
+        return 1;
+    }
     if (test_empty_input() != 0) {
         return 1;
     }
