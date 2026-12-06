@@ -11,8 +11,8 @@
     } \
 } while (0)
 
-/* 文字列を解析して名前検査し、解析が成功していれば検査の結果を返す。解析失敗は -1 */
-static int check_text(const char *text, FcDiagnostic *diagnostic, FcScopeStatus *status)
+/* 文字列を解析して名前検査し、解析が成功していれば検査の結果を返す。解析失敗は -1。references は NULL でもよい */
+static int check_text(const char *text, FcReferenceList *references, FcDiagnostic *diagnostic, FcScopeStatus *status)
 {
     FcSource source = {(unsigned char *)text, strlen(text)};
     FcDiagnostic parse_diagnostic;
@@ -22,7 +22,7 @@ static int check_text(const char *text, FcDiagnostic *diagnostic, FcScopeStatus 
         fprintf(stderr, "test_scope: \"%s\" failed to parse: %s\n", text, parse_diagnostic.message);
         return -1;
     }
-    *status = fc_scope_check(&source, program, diagnostic);
+    *status = fc_scope_check(&source, program, references, diagnostic);
     fc_ast_free(program);
     return 0;
 }
@@ -33,7 +33,7 @@ static int expect_ok(const char *text)
     FcDiagnostic diagnostic;
     FcScopeStatus status;
 
-    if (check_text(text, &diagnostic, &status) != 0) {
+    if (check_text(text, NULL, &diagnostic, &status) != 0) {
         return 1;
     }
     if (status != FC_SCOPE_OK) {
@@ -50,7 +50,7 @@ static int expect_error(const char *text, FcScopeStatus expected, const char *me
     FcDiagnostic diagnostic;
     FcScopeStatus status;
 
-    if (check_text(text, &diagnostic, &status) != 0) {
+    if (check_text(text, NULL, &diagnostic, &status) != 0) {
         return 1;
     }
     if (status != expected || strcmp(diagnostic.message, message) != 0
@@ -101,6 +101,53 @@ static int test_scope_rejects(void)
     return 0;
 }
 
+/* 同じ型の同名メソッドの重複と、メソッドの外の this の拒否を確認する */
+static int test_method_and_this(void)
+{
+    CHECK(expect_ok("struct P { x: int = 1; } fn P.get(void) -> int { if (1) { return this.x; } return 0; }") == 0);
+    CHECK(expect_ok("struct P { x: int = 1; } struct Q { y: int = 2; } fn P.get(void) -> int { return 1; } fn Q.get(void) -> int { return 2; }") == 0);
+    CHECK(expect_error("struct P { x: int = 1; } fn P.get(void) -> int { return 1; } fn P.get(void) -> int { return 2; }",
+        FC_SCOPE_DUPLICATE, "同じ型に同じ名前のメソッドを2回宣言できません", 1, 67) == 0);
+    CHECK(expect_error("fn f(void) { return this; }", FC_SCOPE_UNDEFINED,
+        "this はメソッドの中だけで使えます", 1, 21) == 0);
+    return 0;
+}
+
+/* 使用箇所が解決先の宣言に記録され、shadowingでは内側の宣言が記録されることを確認する */
+static int test_references(void)
+{
+    FcReferenceList references = {NULL, 0, 0};
+    FcDiagnostic diagnostic;
+    FcScopeStatus status;
+
+    /* 関数呼び出しは関数の宣言を指す（前方参照） */
+    CHECK(check_text("fn f(void) { g(); } fn g(void) { }", &references, &diagnostic, &status) == 0);
+    CHECK(status == FC_SCOPE_OK);
+    fc_reference_list_free(&references);
+
+    /* 外側の a を内側の a が隠すので、代入は内側の宣言を指す */
+    CHECK(check_text("var a = 1; fn f(void) { var a = 2; a = 3; }", &references, &diagnostic, &status) == 0);
+    CHECK(status == FC_SCOPE_OK);
+    CHECK(references.count == 1);
+    CHECK(references.items[0].use.start.offset == 35);
+    CHECK(references.items[0].declaration.start.offset == 28);
+    CHECK(references.items[0].kind == FC_SYMBOL_LOCAL);
+    fc_reference_list_free(&references);
+
+    /* this は受け手の型の範囲に解決される */
+    CHECK(check_text("struct P { x: int = 1; } fn P.get(void) -> int { return this.x; }", &references, &diagnostic, &status) == 0);
+    CHECK(status == FC_SCOPE_OK);
+    CHECK(references.count == 1);
+    CHECK(references.items[0].use.start.offset == 56);
+    CHECK(references.items[0].declaration.start.offset == 28);
+    CHECK(references.items[0].kind == FC_SYMBOL_PARAM);
+    fc_reference_list_free(&references);
+
+    /* 一覧を解放しても二度目の解放は安全 */
+    fc_reference_list_free(&references);
+    return 0;
+}
+
 /* スコープ表の開始・終了・重複・探索が、内側から外側の順で働くことを確認する */
 static int test_scope_table(void)
 {
@@ -146,6 +193,12 @@ int main(void)
         return 1;
     }
     if (test_scope_rejects() != 0) {
+        return 1;
+    }
+    if (test_method_and_this() != 0) {
+        return 1;
+    }
+    if (test_references() != 0) {
         return 1;
     }
     if (test_scope_table() != 0) {

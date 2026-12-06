@@ -15,12 +15,31 @@
 
 /*
 {
+  "責務": { "MethodEntry": "登録済みメソッドの受け手の型名とメソッド名の範囲を持つ" },
+  "フィールド": {
+    "receiver": "受け手の型名（TYPE_REF）の範囲",
+    "name": "メソッド名（IDENT）の範囲"
+  }
+}
+*/
+typedef struct {
+    FcSpan receiver;
+    FcSpan name;
+} MethodEntry;
+
+/*
+{
   "責務": { "Checker": "名前検査の途中で共有する状態をまとめる" },
   "フィールド": {
     "source": "名前の文字列を持つソース",
     "table": "使用中のスコープ表",
     "diagnostic": "エラー時の書込み先。NULLなら書かない",
-    "in_method": "メソッドの本体を検査中なら1。`this` を未定義扱いにしない"
+    "references": "解決した参照の書込み先。NULLなら記録しない",
+    "methods": "登録済みメソッドの配列。所有する",
+    "method_count": "methodsの使用中の数",
+    "method_capacity": "methodsの確保済みの要素数",
+    "in_method": "メソッドの本体を検査中なら1",
+    "receiver": "検査中のメソッドの受け手の型名の範囲。`this` の解決先になる"
   }
 }
 */
@@ -28,8 +47,19 @@ typedef struct {
     const FcSource *source;
     FcScopeTable *table;
     FcDiagnostic *diagnostic;
+    FcReferenceList *references;
+    MethodEntry *methods;
+    size_t method_count;
+    size_t method_capacity;
     int in_method;
+    FcSpan receiver;
 } Checker;
+
+/* 「this」の説明文。メソッドの本体の外で使われた時に使う */
+#define MESSAGE_THIS_OUTSIDE "this はメソッドの中だけで使えます"
+
+/* 同じ型に同名のメソッドを2回宣言した時の説明文 */
+#define MESSAGE_METHOD_DUPLICATE "同じ型に同じ名前のメソッドを2回宣言できません"
 
 /*
 {
@@ -125,29 +155,131 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 
 /*
 {
-  "責務": { "use_name": "使われているIDENTが、見えている宣言を持つかを調べる" },
+  "責務": { "add_reference": "使用箇所と解決先の組を参照の一覧に追記する" },
   "処理": [
-    "メソッドの本体で `this` なら、受け手として常に見えているとみなす",
-    "fc_scope_lookup で探し、見つからなければ位置付きで報告する"
+    "一覧がNULLなら記録しない",
+    "配列が満杯なら容量を2倍（最低8）に広げる",
+    "末尾に追加する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "use": "使用しているIDENTの範囲",
+    "declaration": "解決先の宣言の範囲",
+    "kind": "解決先の名前の種類"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。拡張に失敗すればFC_SCOPE_OUT_OF_MEMORY で、一覧は元のまま" }],
+  "副作用": { "references": "成功時に1件増える" }
+}
+*/
+static FcScopeStatus add_reference(Checker *checker, FcSpan use, FcSpan declaration, FcSymbolKind kind)
+{
+    FcReferenceList *list = checker->references;
+    FcReference *grown;
+    size_t capacity;
+
+    if (list == NULL) {
+        return FC_SCOPE_OK;
+    }
+    if (list->count == list->capacity) {
+        capacity = list->capacity != 0 ? list->capacity * 2 : SCOPE_INITIAL_CAPACITY;
+        grown = realloc(list->items, capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return FC_SCOPE_OUT_OF_MEMORY;
+        }
+        list->items = grown;
+        list->capacity = capacity;
+    }
+    list->items[list->count].use = use;
+    list->items[list->count].declaration = declaration;
+    list->items[list->count].kind = kind;
+    list->count += 1;
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "declare_method": "メソッドを「受け手の型名・メソッド名」の組として登録し、同じ組の重複を拒否する" },
+  "処理": [
+    "登録済みのメソッドと、受け手の型名とメソッド名の両方を比べる",
+    "同じ組があれば、メソッド名の位置に説明文を書いて拒否する",
+    "なければ配列の末尾に追加する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "METHODノード。子は受け手の型・名前・引数・戻り値・本体の順"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、メモリ不足はFC_SCOPE_OUT_OF_MEMORY" }],
+  "副作用": { "diagnostic": "重複時に位置と説明を書く", "methods": "成功時に1件増える" }
+}
+*/
+static FcScopeStatus declare_method(Checker *checker, const FcAstNode *node)
+{
+    MethodEntry *grown;
+    MethodEntry entry;
+    size_t capacity;
+    size_t i;
+
+    entry.receiver = node->children[0]->span;
+    entry.name = node->children[1]->span;
+    for (i = 0; i < checker->method_count; i++) {
+        if (span_same_text(checker->source, checker->methods[i].receiver, entry.receiver)
+            && span_same_text(checker->source, checker->methods[i].name, entry.name)) {
+            set_diagnostic(checker, entry.name, MESSAGE_METHOD_DUPLICATE);
+            return FC_SCOPE_DUPLICATE;
+        }
+    }
+    if (checker->method_count == checker->method_capacity) {
+        capacity = checker->method_capacity != 0 ? checker->method_capacity * 2 : SCOPE_INITIAL_CAPACITY;
+        grown = realloc(checker->methods, capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return FC_SCOPE_OUT_OF_MEMORY;
+        }
+        checker->methods = grown;
+        checker->method_capacity = capacity;
+    }
+    checker->methods[checker->method_count] = entry;
+    checker->method_count += 1;
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "use_name": "使われているIDENTが、見えている宣言に解決できるかを調べ、解決先を記録する" },
+  "処理": [
+    "`this` は、メソッドの本体の中なら受け手の型の範囲に解決する。外なら位置付きで拒否する",
+    "それ以外は fc_scope_lookup で探し、見つからなければ位置付きで報告する",
+    "解決できた時、参照の一覧があれば使用箇所と解決先を追記する"
   ],
   "引数": {
     "checker": "検査の状態",
     "ident": "使われているIDENTノード"
   },
-  "戻り値": [{ "FcScopeStatus": "見つかればFC_SCOPE_OK、なければFC_SCOPE_UNDEFINED" }],
-  "副作用": { "diagnostic": "未定義の時に位置と説明を書く" }
+  "戻り値": [{ "FcScopeStatus": "解決できればFC_SCOPE_OK。見えなければFC_SCOPE_UNDEFINED。記録に失敗すればFC_SCOPE_OUT_OF_MEMORY" }],
+  "副作用": {
+    "diagnostic": "未定義・メソッド外の this の時に位置と説明を書く",
+    "references": "解決できた時に1件追記する"
+  }
 }
 */
 static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
 {
-    if (checker->in_method && span_text_equals(checker->source, ident->span, "this")) {
-        return FC_SCOPE_OK;
+    const FcSymbol *found;
+    FcScopeStatus status;
+
+    if (span_text_equals(checker->source, ident->span, "this")) {
+        if (!checker->in_method) {
+            set_diagnostic(checker, ident->span, MESSAGE_THIS_OUTSIDE);
+            return FC_SCOPE_UNDEFINED;
+        }
+        return add_reference(checker, ident->span, checker->receiver, FC_SYMBOL_PARAM);
     }
-    if (fc_scope_lookup(checker->table, checker->source, ident->span) == NULL) {
+    found = fc_scope_lookup(checker->table, checker->source, ident->span);
+    if (found == NULL) {
         set_diagnostic(checker, ident->span, MESSAGE_UNDEFINED);
         return FC_SCOPE_UNDEFINED;
     }
-    return FC_SCOPE_OK;
+    status = add_reference(checker, ident->span, found->name, found->kind);
+    return status;
 }
 
 /*
@@ -395,6 +527,10 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
         return status;
     }
     checker->in_method = in_method;
+    if (in_method) {
+        /* メソッドの先頭の子は受け手の型。`this` の解決先になる */
+        checker->receiver = node->children[0]->span;
+    }
     for (i = 0; i < node->child_count; i++) {
         const FcAstNode *child = node->children[i];
 
@@ -439,6 +575,8 @@ static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
         return declare_name(checker, node->children[0], FC_SYMBOL_TYPE);
     case FC_AST_VAR_DECL:
         return declare_name(checker, node->children[0], FC_SYMBOL_GLOBAL);
+    case FC_AST_METHOD:
+        return declare_method(checker, node);
     default:
         return FC_SCOPE_OK;
     }
@@ -610,7 +748,19 @@ const FcSymbol *fc_scope_lookup(const FcScopeTable *table, const FcSource *sourc
     return NULL;
 }
 
-FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, FcDiagnostic *diagnostic)
+void fc_reference_list_free(FcReferenceList *list)
+{
+    if (list == NULL) {
+        return;
+    }
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, FcReferenceList *references,
+    FcDiagnostic *diagnostic)
 {
     Checker checker;
     FcScopeStatus status = FC_SCOPE_OK;
@@ -621,7 +771,13 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
     }
     checker.source = source;
     checker.diagnostic = diagnostic;
+    checker.references = references;
+    checker.methods = NULL;
+    checker.method_count = 0;
+    checker.method_capacity = 0;
     checker.in_method = 0;
+    checker.receiver.start.offset = 0;
+    checker.receiver.end.offset = 0;
     checker.table = fc_scope_table_new();
     if (checker.table == NULL) {
         return FC_SCOPE_OUT_OF_MEMORY;
@@ -635,6 +791,7 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
         status = check_top_level(&checker, program->children[i]);
     }
 
+    free(checker.methods);
     fc_scope_table_free(checker.table);
     return status;
 }

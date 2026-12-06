@@ -155,9 +155,54 @@ const FcSymbol *fc_scope_lookup(const FcScopeTable *table, const FcSource *sourc
 
 /*
 {
+  "責務": { "FcReference": "1つの使用箇所が解決された宣言を表す" },
+  "フィールド": {
+    "use": "使用しているIDENTの範囲",
+    "declaration": "解決先の宣言の範囲。`this` の場合はメソッドの受け手の型の範囲",
+    "kind": "解決先の名前の種類"
+  }
+}
+*/
+typedef struct {
+    FcSpan use;
+    FcSpan declaration;
+    FcSymbolKind kind;
+} FcReference;
+
+/*
+{
+  "責務": { "FcReferenceList": "検査で解決した参照の一覧を所有する" },
+  "フィールド": {
+    "items": "参照の配列。所有する",
+    "count": "使用中の数",
+    "capacity": "itemsの確保済みの要素数"
+  },
+  "補足": ["所有規則: 一覧は fc_reference_list_free で解放する。0初期化した値から使い始める"]
+}
+*/
+typedef struct {
+    FcReference *items;
+    size_t count;
+    size_t capacity;
+} FcReferenceList;
+
+/*
+{
+  "責務": { "fc_reference_list_free": "参照の一覧の配列を解放し、空の状態に戻す" },
+  "引数": { "list": "解放対象。NULLなら何もしない" },
+  "戻り値": [],
+  "副作用": { "list": "items を解放し、count と capacity を0にする" }
+}
+*/
+void fc_reference_list_free(FcReferenceList *list);
+
+/*
+{
   "責務": { "fc_scope_check": "AST全体の名前を検査する。重複宣言と未定義名を、位置付きの最初の1件で報告する" },
   "処理": [
     "トップレベルの fn・struct・enum・const・var を先に登録する（前方参照を許すため）",
+    "メソッドは「受け手の型名・メソッド名」の組で重複を検査する（同じ型の同名メソッドは拒否）",
+    "`this` はメソッドの本体の中だけで使え、解決先は受け手の型の範囲とする",
     "各関数の引数と本体を、同じスコープとして検査する",
     "ブロック・for・メソッドで内側のスコープを開く",
     "初期化式は宣言より前の名前で解決する",
@@ -167,13 +212,18 @@ const FcSymbol *fc_scope_lookup(const FcScopeTable *table, const FcSource *sourc
   "引数": {
     "source": "ASTの元になったソース",
     "program": "fc_parseが返したPROGRAMのルート",
+    "references": "解決した使用箇所を追記する一覧。NULLなら記録しない。呼び出し前に0初期化しておく",
     "diagnostic": "エラー時の書込み先。NULLでも動くが、エラーの理由は分からなくなる"
   },
   "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED（どちらもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
-  "副作用": { "diagnostic": "重複・未定義の時に、位置と説明を書き込む。メモリ不足では書かない" },
+  "副作用": {
+    "diagnostic": "重複・未定義の時に、位置と説明を書き込む。メモリ不足では書かない",
+    "references": "使用箇所が解決できた時に1件ずつ追記する（失敗した検査の分は残してよい）"
+  },
   "補足": ["表はこの関数の中だけで使い、解放する。外から見える表は作らない"]
 }
 */
-FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, FcDiagnostic *diagnostic);
+FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, FcReferenceList *references,
+    FcDiagnostic *diagnostic);
 
 #endif
