@@ -1,0 +1,179 @@
+#ifndef FASTC_SCOPE_H
+#define FASTC_SCOPE_H
+
+#include <stddef.h>
+
+#include "ast.h"
+#include "parser.h"
+#include "source.h"
+
+/*
+{
+  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名を区別する" }
+}
+*/
+typedef enum {
+    FC_SCOPE_OK = 0,
+    FC_SCOPE_INVALID_ARGUMENT,
+    FC_SCOPE_OUT_OF_MEMORY,
+    FC_SCOPE_DUPLICATE,
+    FC_SCOPE_UNDEFINED
+} FcScopeStatus;
+
+/*
+{
+  "責務": { "FcSymbolKind": "名前の種類を表す。検査の段階では型や値の情報は持たない" },
+  "補足": [
+    "FUNCTION: トップレベルの fn（メソッドは含まない）",
+    "TYPE: トップレベルの struct・enum",
+    "GLOBAL: トップレベルの const・var",
+    "PARAM: 引数。メソッドの `this` は表に登録せず、検査の中で受け手として扱う",
+    "LOCAL: ブロック内の const・var（for の初期化の宣言も含む）"
+  ]
+}
+*/
+typedef enum {
+    FC_SYMBOL_FUNCTION = 0,
+    FC_SYMBOL_TYPE,
+    FC_SYMBOL_GLOBAL,
+    FC_SYMBOL_PARAM,
+    FC_SYMBOL_LOCAL
+} FcSymbolKind;
+
+/*
+{
+  "責務": { "FcSymbol": "1つの宣言された名前を表す。名前の文字列は持たず、宣言したIDENTのspanで元のソースを指す" },
+  "フィールド": {
+    "name": "宣言したIDENTの範囲。名前の比較はこの範囲のbyte列で行う",
+    "kind": "名前の種類"
+  }
+}
+*/
+typedef struct {
+    FcSpan name;
+    FcSymbolKind kind;
+} FcSymbol;
+
+/*
+{
+  "責務": { "FcScopeTable": "スコープの入れ子と、見えている名前の並びを保持する。内側の宣言ほど後ろに並ぶ" },
+  "フィールド": {
+    "symbols": "見えている名前の配列。スコープを抜けると、そのスコープの分を切り詰める",
+    "symbol_count": "symbolsの使用中の数",
+    "symbol_capacity": "symbolsの確保済みの要素数",
+    "scope_starts": "各スコープが始まる symbols の添字。先頭は関数の外側（ファイル）スコープ",
+    "scope_count": "scope_startsの使用中の数",
+    "scope_capacity": "scope_startsの確保済みの要素数"
+  },
+  "補足": ["所有規則: 作成した表は fc_scope_table_free で解放する"]
+}
+*/
+typedef struct {
+    FcSymbol *symbols;
+    size_t symbol_count;
+    size_t symbol_capacity;
+    size_t *scope_starts;
+    size_t scope_count;
+    size_t scope_capacity;
+} FcScopeTable;
+
+/*
+{
+  "責務": { "fc_scope_table_new": "空のスコープ表を作る。外側のスコープを1つ持った状態にする" },
+  "処理": ["表の構造体を確保する", "外側（ファイル）スコープを開始する"],
+  "戻り値": [{ "FcScopeTable *": "作成した表。メモリ不足ならNULL。解放はfc_scope_table_freeで行う" }],
+  "副作用": { "heap": "表を確保する" }
+}
+*/
+FcScopeTable *fc_scope_table_new(void);
+
+/*
+{
+  "責務": { "fc_scope_table_free": "表と内部の配列をすべて解放する" },
+  "引数": { "table": "解放対象。NULLなら何もしない" },
+  "戻り値": [],
+  "副作用": { "heap": "表の内部配列を含めて解放する。解放後のポインタは使わない" }
+}
+*/
+void fc_scope_table_free(FcScopeTable *table);
+
+/*
+{
+  "責務": { "fc_scope_enter": "新しい内側のスコープを開始する" },
+  "処理": ["現在の symbol_count を開始位置として記録する"],
+  "引数": { "table": "対象の表" },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK、メモリ不足はFC_SCOPE_OUT_OF_MEMORY" }],
+  "副作用": { "table": "scope_startsが増える" }
+}
+*/
+FcScopeStatus fc_scope_enter(FcScopeTable *table);
+
+/*
+{
+  "責務": { "fc_scope_leave": "最も内側のスコープを終了し、その中の名前をすべて見えなくする" },
+  "処理": ["最後の開始位置を取り出す", "それ以降のsymbolsを捨てる"],
+  "引数": { "table": "対象の表。外側スコープは閉じない" },
+  "戻り値": [],
+  "副作用": { "table": "symbolsとscope_startsが縮む" }
+}
+*/
+void fc_scope_leave(FcScopeTable *table);
+
+/*
+{
+  "責務": { "fc_scope_declare": "現在のスコープに名前を登録する。同じスコープに同名があれば拒否する" },
+  "処理": [
+    "現在のスコープの中に同じ名前があるか調べる（外側のスコープは見ない）",
+    "あればFC_SCOPE_DUPLICATEを返し、登録しない",
+    "なければ末尾に追加する"
+  ],
+  "引数": {
+    "table": "対象の表",
+    "source": "名前の文字列を持つソース",
+    "name": "宣言したIDENTの範囲",
+    "kind": "名前の種類"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK、同じスコープの重複はFC_SCOPE_DUPLICATE、メモリ不足はFC_SCOPE_OUT_OF_MEMORY" }],
+  "副作用": { "table": "成功時のみsymbolsが増える" }
+}
+*/
+FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSpan name, FcSymbolKind kind);
+
+/*
+{
+  "責務": { "fc_scope_lookup": "名前を内側から外側へ探し、最初に見つかった宣言を返す" },
+  "処理": ["symbolsを末尾から先頭へ走査し、名前のbyte列が一致する最初のものを返す"],
+  "引数": {
+    "table": "対象の表",
+    "source": "名前の文字列を持つソース",
+    "name": "探す名前のIDENTの範囲"
+  },
+  "戻り値": [{ "const FcSymbol *": "見つかった宣言。見つからなければNULL。表の内部を指すので、表の変更後は使わない" }]
+}
+*/
+const FcSymbol *fc_scope_lookup(const FcScopeTable *table, const FcSource *source, FcSpan name);
+
+/*
+{
+  "責務": { "fc_scope_check": "AST全体の名前を検査する。重複宣言と未定義名を、位置付きの最初の1件で報告する" },
+  "処理": [
+    "トップレベルの fn・struct・enum・const・var を先に登録する（前方参照を許すため）",
+    "各関数の引数と本体を、同じスコープとして検査する",
+    "ブロック・for・メソッドで内側のスコープを開く",
+    "初期化式は宣言より前の名前で解決する",
+    "IDENTの使用は、見えている宣言があるか調べる",
+    "MEMBERの右側・MODULE_PATH・QUALIFIEDは検査しない（別のpackageの名前は後段で扱う）"
+  ],
+  "引数": {
+    "source": "ASTの元になったソース",
+    "program": "fc_parseが返したPROGRAMのルート",
+    "diagnostic": "エラー時の書込み先。NULLでも動くが、エラーの理由は分からなくなる"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED（どちらもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
+  "副作用": { "diagnostic": "重複・未定義の時に、位置と説明を書き込む。メモリ不足では書かない" },
+  "補足": ["表はこの関数の中だけで使い、解放する。外から見える表は作らない"]
+}
+*/
+FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, FcDiagnostic *diagnostic);
+
+#endif
