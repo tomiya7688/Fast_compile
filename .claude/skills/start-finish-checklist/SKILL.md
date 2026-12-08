@@ -9,6 +9,7 @@ description: 作業の開始時と完了報告前に行う確認。設計書・�
 
 ## 開始時
 
+0. Issue1件の作業全体の手順は skill `fastc-feature-workflow` を正とする。この一覧はその中の確認項目の要約。
 1. `git status` と `git worktree list` を確認する。他のworktree・ブランチが同じファイルを変更していないか `git log --oneline -5 -- <対象>` で見る。必要なら取り込む（他者の未コミット変更を捨てる操作は確認する）。
 2. `AGENTS.md`・`CLAUDE.md` から設計書の目次（`docs/README.md` など）を開き、変更対象の設計書を見つける。
 3. 整形・テスト・ビルドのコマンドを、`README`・`AGENTS.md`・CI設定から確認する。

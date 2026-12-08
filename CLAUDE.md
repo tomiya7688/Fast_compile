@@ -18,6 +18,7 @@
 - **重い調査**: 広範囲の探索・長いログや差分の読み取りはサブエージェント（`search`・`grep`・`docs`）に任せ、結論だけ受け取る。
 - **学習・重い推論**: GPUを最大限使う。メモリ不足はまずオフロード（fp16/bf16・勾配累積・勾配チェックポイント・CPU/NVMeオフロード）で解決し、CPU実行はGPUが使えない時のフォールバックに限る。
 - **共有キュー**: クラウドに共有キューは無い。同時に複数の重い学習・推論を起動せず、1件ずつ順に実行する。
+- **標準手順**: Issue1件の作業（設計・テスト先行の実装・評価・main への反映）は skill `fastc-feature-workflow` を使う。評価は `python3 tools/evaluate.py --base origin/main` で一括実行する。
 - **作業開始・完了**: skill `start-finish-checklist`（設計書・リンク・整形・テスト・worktree・個人情報の確認）を使う。整形は `.claude/cloud-rules/FORMAT_RULES.md`、検査は `python3 tools/check_docs.py` と `python3 tools/check_links.py`、文脈が約150kを超えたら `.claude/cloud-rules/HANDOFF.md`。
 - **作業の完了条件（mainへの反映）**: 作業は、変更が `main` に反映されて初めて完了とする。コミットやブランチへの push だけでは完了にしない。テストが通ったら、許可を求めずに `main` へマージして push する。マージできない場合（競合・保護ブランチなど）は、理由を最終報告の冒頭に書く。反映されていない変更は「何もしていない」のと同じとみなす。
 - **除外（クラウドでは適用しない）**: Eドライブのworktree規則、共通キュー、学習キュー、Codex経由のWeb調査、複数AIレビューの起動手順（これらはローカル環境の仕組み）。

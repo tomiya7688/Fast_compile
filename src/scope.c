@@ -325,7 +325,14 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
     }
 }
 
-/* resolve_block_body と resolve_stmt は互いに呼び合うため、先に宣言しておく */
+/*
+{
+  "責務": { "resolve_stmt": "文を1つ検査し、宣言と参照を記録する" },
+  "処理": ["resolve_block_body と相互に呼び合うため、先に宣言しておく"],
+  "引数": { "checker": "検査の状態", "node": "検査する文のノード" },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK、それ以外は失敗の種類" }]
+}
+*/
 static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node);
 
 /*
