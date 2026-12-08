@@ -71,7 +71,7 @@ def check_docs():
 
 def changed_files(base):
     """基準から変更された文書（.md）と、C言語のファイルを返す。"""
-    code, out = run(["git", "diff", "--name-only", f"{base}...HEAD"])
+    code, out = run(["git", "-c", "core.quotepath=false", "diff", "--name-only", f"{base}...HEAD"])
     if code != 0:
         return [], []
     files = out.splitlines()
