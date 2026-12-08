@@ -11,7 +11,22 @@
     } \
 } while (0)
 
-/* 指定した範囲を持つスパンを作る */
+/*
+{
+  "責務": {
+    "make_span": "指定した範囲を持つFcSpanを作る"
+  },
+  "引数": {
+    "start": "開始オフセット",
+    "end": "終了オフセット（排他）"
+  },
+  "戻り値": [
+    {
+      "FcSpan": "範囲を持つスパン"
+    }
+  ]
+}
+*/
 static FcSpan make_span(size_t start, size_t end)
 {
     FcSpan span;
@@ -22,7 +37,23 @@ static FcSpan make_span(size_t start, size_t end)
     return span;
 }
 
-/* 文字列全体を1つの整数リテラルとして宣言型に対して検査する */
+/*
+{
+  "責務": {
+    "check_literal": "文字列全体を1つの整数リテラルとして宣言型に対して検査する"
+  },
+  "引数": {
+    "text": "リテラルの文字列",
+    "negative": "単項マイナスが付いていれば非0",
+    "target": "宣言型"
+  },
+  "戻り値": [
+    {
+      "FcTypeStatus": "fc_check_int_literal の結果"
+    }
+  ]
+}
+*/
 static FcTypeStatus check_literal(const char *text, int negative, FcTypeKind target)
 {
     FcSource source = {(unsigned char *)text, strlen(text)};
@@ -31,7 +62,18 @@ static FcTypeStatus check_literal(const char *text, int negative, FcTypeKind tar
     return fc_check_int_literal(&source, make_span(0, strlen(text)), negative, target, &diagnostic);
 }
 
-/* 組み込み型の綴りを型に変換でき、未知の綴りは FC_TYPE_NONE になることを確かめる */
+/*
+{
+  "責務": {
+    "test_type_names": "組み込み型の綴りの変換と、未知の綴りの扱いを確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_type_names(void)
 {
     const char *text = "int uint integer in void bool byte";
@@ -49,7 +91,18 @@ static int test_type_names(void)
     return 0;
 }
 
-/* 整数型の性質（幅・符号・整数かどうか）と、整数でない型を確かめる */
+/*
+{
+  "責務": {
+    "test_type_properties": "整数型の幅・符号・整数かどうかを確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_type_properties(void)
 {
     CHECK(fc_type_bits(FC_TYPE_SBYTE) == 8);
@@ -66,7 +119,18 @@ static int test_type_properties(void)
     return 0;
 }
 
-/* リテラルの既定型が整数は int、小数は float であることを確かめる */
+/*
+{
+  "責務": {
+    "test_literal_default": "リテラルの既定型を確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_literal_default(void)
 {
     CHECK(fc_literal_default_type(FC_LITERAL_INT) == FC_TYPE_INT);
@@ -74,7 +138,18 @@ static int test_literal_default(void)
     return 0;
 }
 
-/* 各整数型の境界値（最大・最大+1・最小・最小-1）を確かめる */
+/*
+{
+  "責務": {
+    "test_int_range_boundaries": "各整数型の境界値を確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_int_range_boundaries(void)
 {
     CHECK(check_literal("127", 0, FC_TYPE_SBYTE) == FC_TYPE_OK);
@@ -114,7 +189,18 @@ static int test_int_range_boundaries(void)
     return 0;
 }
 
-/* 整数リテラルを整数型以外の宣言に置くと、型の不一致として失敗することを確かめる */
+/*
+{
+  "責務": {
+    "test_int_literal_non_integer_target": "整数型以外の宣言への整数リテラルを拒否することを確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_int_literal_non_integer_target(void)
 {
     CHECK(check_literal("1", 0, FC_TYPE_BOOL) == FC_TYPE_NOT_INTEGER);
@@ -123,7 +209,18 @@ static int test_int_literal_non_integer_target(void)
     return 0;
 }
 
-/* 範囲外のときは、リテラルの位置と日本語の文言を診断に書くことを確かめる */
+/*
+{
+  "責務": {
+    "test_diagnostic_position": "範囲外と型不一致の位置と文言を確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_diagnostic_position(void)
 {
     const char *text = "x = 128";
@@ -145,7 +242,18 @@ static int test_diagnostic_position(void)
     return 0;
 }
 
-/* 空の範囲や不正な引数を拒否することを確かめる */
+/*
+{
+  "責務": {
+    "test_invalid_arguments": "空の範囲と不正な引数を拒否することを確かめる"
+  },
+  "戻り値": [
+    {
+      "int": "成功は0、失敗は1"
+    }
+  ]
+}
+*/
 static int test_invalid_arguments(void)
 {
     const char *text = "1";
