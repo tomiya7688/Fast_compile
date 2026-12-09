@@ -192,7 +192,7 @@ static int test_int_range_boundaries(void)
 /*
 {
   "責務": {
-    "test_int_literal_non_integer_target": "整数型以外の宣言への整数リテラルを拒否することを確かめる"
+    "test_int_literal_non_integer_target": "小数型の宣言は範囲検査なしで通り、bool・voidの宣言は拒否されることを確かめる"
   },
   "戻り値": [
     {
@@ -204,8 +204,10 @@ static int test_int_range_boundaries(void)
 static int test_int_literal_non_integer_target(void)
 {
     CHECK(check_literal("1", 0, FC_TYPE_BOOL) == FC_TYPE_NOT_INTEGER);
-    CHECK(check_literal("1", 0, FC_TYPE_FLOAT) == FC_TYPE_NOT_INTEGER);
     CHECK(check_literal("1", 0, FC_TYPE_VOID) == FC_TYPE_NOT_INTEGER);
+    /* 小数型の宣言はリテラルをその型として解釈するので範囲検査は行わない */
+    CHECK(check_literal("99999999999999999999999999", 0, FC_TYPE_FLOAT) == FC_TYPE_OK);
+    CHECK(check_literal("1", 0, FC_TYPE_DOUBLE) == FC_TYPE_OK);
     return 0;
 }
 
@@ -238,7 +240,7 @@ static int test_diagnostic_position(void)
     memset(&diagnostic, 0, sizeof(diagnostic));
     status = fc_check_int_literal(&source, make_span(4, 7), 0, FC_TYPE_BOOL, &diagnostic);
     CHECK(status == FC_TYPE_NOT_INTEGER);
-    CHECK(strcmp(diagnostic.message, "整数リテラルは整数型の宣言にだけ使えます") == 0);
+    CHECK(strcmp(diagnostic.message, "整数リテラルは数値型の宣言にだけ使えます") == 0);
     return 0;
 }
 
@@ -265,6 +267,66 @@ static int test_invalid_arguments(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "check_decl": "変数宣言を解析し、fc_check_var_literals の結果を返す" },
+  "引数": { "text": "ソース", "status": "検査結果の出力先", "diagnostic": "失敗時の診断の出力先" },
+  "戻り値": [{ "int": "解析できれば0、解析に失敗すれば-1" }]
+}
+*/
+static int check_decl(const char *text, FcTypeStatus *status, FcDiagnostic *diagnostic)
+{
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    FcDiagnostic parse_diagnostic;
+    FcAstNode *program = fc_parse(&source, &parse_diagnostic);
+
+    if (program == NULL) {
+        fprintf(stderr, "test_types: \"%s\" failed to parse: %s\n", text, parse_diagnostic.message);
+        return -1;
+    }
+    *status = fc_check_var_literals(&source, program, diagnostic);
+    fc_ast_free(program);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_var_literal_declarations": "変数宣言の整数リテラルが範囲内・範囲外・負の値で正しく判定されることを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_var_literal_declarations(void)
+{
+    FcTypeStatus status;
+    FcDiagnostic diagnostic;
+
+    CHECK(check_decl("fn f(void) { var x: byte = 255; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OK);
+
+    CHECK(check_decl("fn f(void) { var x: byte = 256; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(diagnostic.span.start.column == 28);
+    CHECK(strcmp(diagnostic.message, "リテラルが型の範囲外です") == 0);
+
+    CHECK(check_decl("fn f(void) { var x: sbyte = -128; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OK);
+
+    CHECK(check_decl("fn f(void) { var x: sbyte = -129; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OUT_OF_RANGE);
+    /* 診断はリテラル本体（数字）を指す。負の符号の位置ではない */
+    CHECK(diagnostic.span.start.column == 30);
+
+    CHECK(check_decl("fn f(void) { var x: ulong = 18446744073709551616; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OUT_OF_RANGE);
+
+    /* 型注釈が無い宣言や、初期値が整数リテラルでない宣言は検査しない */
+    CHECK(check_decl("fn f(void) { var x = 99999999999; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OK);
+    CHECK(check_decl("fn f(void) { var x: byte = y; }", &status, &diagnostic) == 0);
+    CHECK(status == FC_TYPE_OK);
+    return 0;
+}
+
 int main(void)
 {
     if (test_type_names() != 0) {
@@ -286,6 +348,9 @@ int main(void)
         return 1;
     }
     if (test_invalid_arguments() != 0) {
+        return 1;
+    }
+    if (test_var_literal_declarations() != 0) {
         return 1;
     }
     puts("test_types: OK");

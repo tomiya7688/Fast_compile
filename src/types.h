@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "ast.h"
 #include "lexer.h"
 #include "parser.h"
 #include "source.h"
@@ -124,11 +125,22 @@ FcTypeKind fc_literal_default_type(FcLiteralKind kind);
     "target": "宣言型",
     "diagnostic": "失敗時に位置と文言を書く"
   },
-  "戻り値": [{ "FcTypeStatus": "成功は FC_TYPE_OK。整数型でなければ FC_TYPE_NOT_INTEGER、範囲外は FC_TYPE_OUT_OF_RANGE" }],
+  "戻り値": [{ "FcTypeStatus": "成功は FC_TYPE_OK（小数型の宣言は範囲検査なしで成功）。bool・void など数値型でなければ FC_TYPE_NOT_INTEGER、整数型の範囲外は FC_TYPE_OUT_OF_RANGE" }],
   "副作用": { "diagnostic": "失敗時に文言と位置を書く" }
 }
 */
 FcTypeStatus fc_check_int_literal(const FcSource *source, FcSpan literal, int negative,
     FcTypeKind target, FcDiagnostic *diagnostic);
+
+/*
+{
+  "責務": { "fc_check_var_literals": "変数宣言の型注釈と整数リテラルの初期値を照合し、範囲外を報告する" },
+  "処理": ["AST全体を走査し、型注釈付きの VAR_DECL の整数リテラル初期値を検査する", "最初の失敗で止まる"],
+  "引数": { "source": "ソース", "node": "検査するAST", "diagnostic": "失敗時に位置と文言を書く" },
+  "戻り値": [{ "FcTypeStatus": "すべて通れば FC_TYPE_OK" }],
+  "副作用": { "diagnostic": "失敗時に文言と位置を書く" }
+}
+*/
+FcTypeStatus fc_check_var_literals(const FcSource *source, const FcAstNode *node, FcDiagnostic *diagnostic);
 
 #endif

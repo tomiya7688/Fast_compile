@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ast.h"
+
 /* 組み込み型の綴りと型の対応を並べた表。FC_TYPE_NONE は含めない */
 static const struct {
     const char *name;
@@ -150,7 +152,8 @@ FcTypeKind fc_literal_default_type(FcLiteralKind kind)
 {
   "責務": { "fc_check_int_literal": "整数リテラルが宣言型の範囲に収まるかを検査する" },
   "処理": [
-    "宣言型が整数型かを確かめる",
+    "宣言型が小数型なら範囲検査なしで成功とする",
+    "宣言型が数値型でなければ失敗とする",
     "10進の数字列を uint64 で読み、溢れたら範囲外とする",
     "符号付きは最大値（負のときは最大値+1まで）、符号無しは最大値を超えたら範囲外とする"
   ],
@@ -161,7 +164,7 @@ FcTypeKind fc_literal_default_type(FcLiteralKind kind)
     "target": "宣言型",
     "diagnostic": "失敗時に位置と文言を書く"
   },
-  "戻り値": [{ "FcTypeStatus": "成功は FC_TYPE_OK。整数型でなければ FC_TYPE_NOT_INTEGER、範囲外は FC_TYPE_OUT_OF_RANGE" }],
+  "戻り値": [{ "FcTypeStatus": "成功は FC_TYPE_OK（小数型の宣言は範囲検査なしで成功）。bool・void など数値型でなければ FC_TYPE_NOT_INTEGER、整数型の範囲外は FC_TYPE_OUT_OF_RANGE" }],
   "副作用": { "diagnostic": "失敗時に文言と位置を書く" }
 }
 */
@@ -178,8 +181,12 @@ FcTypeStatus fc_check_int_literal(const FcSource *source, FcSpan literal, int ne
     if (source == NULL || literal.end.offset <= literal.start.offset) {
         return FC_TYPE_INVALID_ARGUMENT;
     }
+    /* 宣言型が小数型なら、リテラルはその型として解釈し範囲検査は行わない */
+    if (target == FC_TYPE_FLOAT || target == FC_TYPE_DOUBLE) {
+        return FC_TYPE_OK;
+    }
     if (!fc_type_is_integer(target)) {
-        set_type_diagnostic(diagnostic, literal, "整数リテラルは整数型の宣言にだけ使えます");
+        set_type_diagnostic(diagnostic, literal, "整数リテラルは数値型の宣言にだけ使えます");
         return FC_TYPE_NOT_INTEGER;
     }
 
@@ -213,6 +220,59 @@ FcTypeStatus fc_check_int_literal(const FcSource *source, FcSpan literal, int ne
     if (magnitude > limit) {
         set_type_diagnostic(diagnostic, literal, "リテラルが型の範囲外です");
         return FC_TYPE_OUT_OF_RANGE;
+    }
+    return FC_TYPE_OK;
+}
+
+/*
+{
+  "責務": { "fc_check_var_literals": "変数宣言の型注釈と整数リテラルの初期値を照合し、範囲外を報告する" },
+  "処理": [
+    "AST全体を深さ優先で走査する",
+    "VAR_DECL の子が TYPE_REF（型注釈）と初期値の式を持つものを選ぶ",
+    "初期値が INT、または OPERATOR '-' を伴う INT のときだけ fc_check_int_literal で検査する",
+    "最初の失敗で止まる"
+  ],
+  "引数": {
+    "source": "ソース",
+    "node": "検査するAST（PROGRAM など）",
+    "diagnostic": "失敗時に位置と文言を書く"
+  },
+  "戻り値": [{ "FcTypeStatus": "すべて通れば FC_TYPE_OK。失敗の種類は fc_check_int_literal に従う" }],
+  "副作用": { "diagnostic": "失敗時に文言と位置を書く" },
+  "補足": ["型注釈が組み込みの綴りでない場合（未知の型名）は検査しない"]
+}
+*/
+FcTypeStatus fc_check_var_literals(const FcSource *source, const FcAstNode *node, FcDiagnostic *diagnostic)
+{
+    size_t i;
+
+    if (source == NULL || node == NULL) {
+        return FC_TYPE_INVALID_ARGUMENT;
+    }
+    if (node->kind == FC_AST_VAR_DECL && node->child_count == 3 && node->children[1]->kind == FC_AST_TYPE_REF) {
+        const FcAstNode *init = node->children[2];
+        FcTypeKind target = fc_type_from_name(source, node->children[1]->span);
+        int negative = 0;
+        FcTypeStatus status;
+
+        if (init->kind == FC_AST_UNARY && init->child_count == 2 && init->children[0]->kind == FC_AST_OPERATOR
+            && source->data[init->children[0]->span.start.offset] == '-') {
+            negative = 1;
+            init = init->children[1];
+        }
+        if (init->kind == FC_AST_INT && target != FC_TYPE_NONE) {
+            status = fc_check_int_literal(source, init->span, negative, target, diagnostic);
+            if (status != FC_TYPE_OK) {
+                return status;
+            }
+        }
+    }
+    for (i = 0; i < node->child_count; i++) {
+        FcTypeStatus status = fc_check_var_literals(source, node->children[i], diagnostic);
+        if (status != FC_TYPE_OK) {
+            return status;
+        }
     }
     return FC_TYPE_OK;
 }
