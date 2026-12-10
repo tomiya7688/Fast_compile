@@ -74,7 +74,7 @@ typedef struct {
 #define MESSAGE_THIS_MOVE "this は読み取り専用なので move できません"
 
 /* move 済みの値を使った時の説明文。位置は使った名前 */
-#define MESSAGE_MOVED "move 済みの値は使えません"
+#define MESSAGE_MOVED "move 済みまたは free 済みの値は使えません"
 
 /* 外側の値を loop の中で move した時の説明文。位置は move する名前 */
 #define MESSAGE_MOVE_IN_LOOP "ループの中で外側の値を move すると、次の周回で使えません"
@@ -90,6 +90,27 @@ typedef struct {
 
 /* move-only のフィールドを値として読んだ時の説明文。位置はメンバーの名前 */
 #define MESSAGE_MOVE_FIELD "move-only のフィールドは値として使えません"
+
+/* free の対象が move-only でない、または名前でない時の説明文。位置は対象 */
+#define MESSAGE_FREE_INVALID "free は move-only の値の名前にだけ使えます"
+
+/* グローバルの値を free した時の説明文。位置は free の対象の名前 */
+#define MESSAGE_FREE_GLOBAL "グローバルの値は free できません"
+
+/* 借用を free した時の説明文。位置は対象の名前 */
+#define MESSAGE_FREE_BORROW "借用は free できません"
+
+/* this を free した時の説明文。位置は this */
+#define MESSAGE_FREE_THIS "this は読み取り専用なので free できません"
+
+/* free を式の中で使った時の説明文。位置は free の呼び出し */
+#define MESSAGE_FREE_EXPR "free は文としてだけ使えます"
+
+/* free の引数の個数が1つでない時の説明文。位置は free の呼び出し */
+#define MESSAGE_FREE_ARGS "free は引数を1つだけ取ります"
+
+/* ループの中で外側の値を free した時の説明文。位置は free の対象の名前 */
+#define MESSAGE_FREE_IN_LOOP "ループの中で外側の値を free すると、次の周回で使えません"
 #define MESSAGE_BORROW_VALUE "借用は &T の引数にだけ渡せます"
 #define MESSAGE_BORROW_ARG "&T の引数には &名前 か借用の名前を渡してください"
 #define MESSAGE_BORROW_NAME "借用は名前1つにだけ使えます"
@@ -1874,19 +1895,22 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident, UseMode 
 
 /*
 {
-  "責務": { "move_name": "move 式のオペランドを検査し、名前の値を move 済みにする" },
+  "責務": { "move_name": "move 式または free 文のオペランドを検査し、名前の値を移動済みにする（free も同じ状態を使う）" },
   "処理": [
-    "オペランドが名前（IDENT）でなければ、位置付きで拒否する",
+    "オペランドが名前（IDENT）でなければ、位置付きで拒否する（free は free 用の説明文）",
+    "freeing が1で this なら、読み取り専用として free 用の説明文で拒否する（メソッドの外は use_name に任せる）",
     "bool のリテラルは拒否する",
     "`this` は use_name に任せて、読み取り専用として拒否させる",
     "宣言が見えなければ use_name に任せて未定義として拒否させる",
     "宣言が move-only でなければ拒否する。グローバルの値は、関数ごとの状態を持たないので拒否する",
     "借用（is_borrow）の名前は move できないので、借用の拒否の状態で拒否する",
+    "free で、外側の宣言を loop の中で移動するなら、use_name より先に free 用の説明文で拒否する（移動済みなら移動済みの説明文を優先する）",
     "use_name で move として検査し、成功したら宣言を move 済みにする"
   ],
   "引数": {
     "checker": "検査の状態",
-    "operand": "move 式のオペランドのノード"
+    "operand": "move 式または free 文のオペランドのノード",
+    "freeing": "1なら free の検査（説明文が free 用になる）、0なら move の検査"
   },
   "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。拒否は FC_SCOPE_MOVE_INVALID・FC_SCOPE_READ_ONLY・FC_SCOPE_UNDEFINED・FC_SCOPE_MOVED などの状態" }],
   "副作用": {
@@ -1895,28 +1919,38 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident, UseMode 
   }
 }
 */
-static FcScopeStatus move_name(Checker *checker, const FcAstNode *operand)
+static FcScopeStatus move_name(Checker *checker, const FcAstNode *operand, int freeing)
 {
     const FcSymbol *found;
     FcSymbol *symbol;
     FcScopeStatus status;
 
     if (operand->kind != FC_AST_IDENT || is_bool_literal(checker->source, operand->span)) {
-        set_diagnostic(checker, operand->span, MESSAGE_MOVE_INVALID);
+        set_diagnostic(checker, operand->span, freeing ? MESSAGE_FREE_INVALID : MESSAGE_MOVE_INVALID);
         return FC_SCOPE_MOVE_INVALID;
+    }
+    /* free の this は、読み取り専用である理由を free 用の説明文で示す。メソッドの外は use_name が未定義として拒否する */
+    if (freeing && checker->in_method && span_text_equals(checker->source, operand->span, "this")) {
+        set_diagnostic(checker, operand->span, MESSAGE_FREE_THIS);
+        return FC_SCOPE_READ_ONLY;
     }
     found = fc_scope_lookup(checker->table, checker->source, operand->span);
     if (found != NULL && found->is_borrow) {
-        set_diagnostic(checker, operand->span, MESSAGE_BORROW_MOVE);
+        set_diagnostic(checker, operand->span, freeing ? MESSAGE_FREE_BORROW : MESSAGE_BORROW_MOVE);
         return FC_SCOPE_BORROW_INVALID;
     }
     if (found != NULL && found->kind == FC_SYMBOL_GLOBAL) {
-        set_diagnostic(checker, operand->span, MESSAGE_MOVE_GLOBAL);
+        set_diagnostic(checker, operand->span, freeing ? MESSAGE_FREE_GLOBAL : MESSAGE_MOVE_GLOBAL);
         return FC_SCOPE_MOVE_INVALID;
     }
     if (found != NULL && !found->is_move_only) {
-        set_diagnostic(checker, operand->span, MESSAGE_MOVE_INVALID);
+        set_diagnostic(checker, operand->span, freeing ? MESSAGE_FREE_INVALID : MESSAGE_MOVE_INVALID);
         return FC_SCOPE_MOVE_INVALID;
+    }
+    /* free は代入の値にならないので、外側の値を loop の中で free すれば、移動済みでない限り次の周回で使えない。use_name より先に、free 用の説明文で拒否する */
+    if (freeing && found != NULL && !found->moved && found->loop_nest < checker->loop_nest) {
+        set_diagnostic(checker, operand->span, MESSAGE_FREE_IN_LOOP);
+        return FC_SCOPE_MOVED;
     }
     status = use_name(checker, operand, USE_MOVE);
     if (status != FC_SCOPE_OK) {
@@ -1927,6 +1961,61 @@ static FcScopeStatus move_name(Checker *checker, const FcAstNode *operand)
         symbol->moved = 1;
     }
     return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "is_free_call": "呼び出しが組み込みの free の呼び出しかを調べる。見える宣言（関数・変数など）があれば組み込みではない" },
+  "処理": [
+    "CALL で、呼び出す式が名前（IDENT）で text が free かを調べる",
+    "見える宣言が fc_scope_lookup で見つからない時だけ1を返す"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "調べる式のノード"
+  },
+  "戻り値": [{ "int": "組み込みの free の呼び出しなら1、そうでなければ0" }]
+}
+*/
+static int is_free_call(const Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *callee;
+
+    if (node->kind != FC_AST_CALL || node->child_count == 0) {
+        return 0;
+    }
+    callee = node->children[0];
+    if (callee->kind != FC_AST_IDENT || !span_text_equals(checker->source, callee->span, "free")) {
+        return 0;
+    }
+    return fc_scope_lookup(checker->table, checker->source, callee->span) == NULL;
+}
+
+/*
+{
+  "責務": { "resolve_free": "free(名前); の文を検査し、名前の値を所有権を失った状態にする" },
+  "処理": [
+    "引数が1つでなければ、呼び出しの位置で個数の誤りとして拒否する",
+    "引数（名前）を move_name に free として渡し、move と同じ検査と状態の更新を行う"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "call": "free の呼び出しのノード。子は free の名前と引数の列"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。個数の誤りは FC_SCOPE_ARGUMENT_COUNT、それ以外は move_name の状態" }],
+  "副作用": {
+    "diagnostic": "拒否した時に位置と説明を書く",
+    "table": "成功時に宣言の moved を1にする"
+  }
+}
+*/
+static FcScopeStatus resolve_free(Checker *checker, const FcAstNode *call)
+{
+    if (call->child_count != 2) {
+        set_diagnostic(checker, call->span, MESSAGE_FREE_ARGS);
+        return FC_SCOPE_ARGUMENT_COUNT;
+    }
+    return move_name(checker, call->children[1], 1);
 }
 
 /*
@@ -2329,6 +2418,7 @@ static FcScopeStatus check_borrow_overlap(Checker *checker, const FcAstNode *nod
     "MEMBERは左の式を resolve_borrow で検査し、check_member で値として解決する。move-only の field は拒否する",
     "CALLは呼び出す式を resolve_callee で解決し、個数が違えば引数より先に check_call で個数を報告する。引数は resolve_call_arg で順に検査し、借用の move の重なりを確かめてから check_call で照合する",
     "MOVEは、オペランドを move_name で検査し、値を move 済みにする",
+    "CALLが組み込みの free なら、式の中では拒否する（free は文の形だけ resolve_stmt が検査する）",
     "QUALIFIED・MODULE_PATHは検査しない（別のpackageの名前は後段）",
     "BINARYは子の式を検査した後、check_binary_operands で両辺の型を照合する",
     "それ以外は子の式を順に検査する"
@@ -2359,7 +2449,7 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
         }
         return check_member(checker, node, 0, 1);
     case FC_AST_MOVE:
-        return move_name(checker, node->children[0]);
+        return move_name(checker, node->children[0], 0);
     case FC_AST_BORROW:
         /* 借用の式は関数の引数の位置でだけ使える。CALL の引数は、この分岐に来る前に resolve_call_arg が検査する */
         set_diagnostic(checker, node->span, MESSAGE_BORROW_VALUE);
@@ -2368,6 +2458,11 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
     case FC_AST_MODULE_PATH:
         return FC_SCOPE_OK;
     case FC_AST_CALL:
+        /* free は文としてだけ使える。式の中の free は位置付きで拒否する */
+        if (is_free_call(checker, node)) {
+            set_diagnostic(checker, node->span, MESSAGE_FREE_EXPR);
+            return FC_SCOPE_MOVE_INVALID;
+        }
         status = resolve_callee(checker, node->children[0]);
         if (status != FC_SCOPE_OK) {
             return status;
@@ -2699,6 +2794,7 @@ static FcScopeStatus resolve_if(Checker *checker, const FcAstNode *node)
     "BLOCKは内側のスコープを開いて本体を検査する",
     "VAR_DECLは初期化式と注釈の型の検査の後に登録する",
     "ASSIGNは代入先の名前を使用として検査し、const への代入と型の照合を行い、その後に式を検査する",
+    "EXPR_STMTの組み込みの free(名前); は resolve_free で検査し、名前を所有権を失った状態にする",
     "IFは resolve_if で検査し、分岐ごとの move の状態を合流する",
     "WHILE・FORは、条件式を check_condition で bool と照合してから、内側のブロックを順に検査する。条件・更新・本体は loop_nest を1つ増やして検査し、終わりの状態は前の状態と合流する",
     "WHILE・FORの本体は loop_depth を1つ増やして検査し、BREAK・CONTINUEは loop_depth が0なら拒否する",
@@ -2752,6 +2848,10 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
     case FC_AST_EXPR_STMT:
         if (node->child_count == 0) {
             return FC_SCOPE_OK;
+        }
+        /* free(名前); は文の形で、所有権を失わせる */
+        if (is_free_call(checker, node->children[0])) {
+            return resolve_free(checker, node->children[0]);
         }
         return resolve_expr(checker, node->children[0]);
     case FC_AST_IF:

@@ -678,18 +678,18 @@ static int test_move_ownership(void)
 
     /* 二重の move と、move 後の使用は、使用の位置で拒否する */
     CHECK(expect_error("fn f(s: string) { const a = move s; const b = move s; }", FC_SCOPE_MOVED,
-        "move 済みの値は使えません", 1, 52) == 0);
+        "move 済みまたは free 済みの値は使えません", 1, 52) == 0);
     CHECK(expect_error("fn f(s: string) { const a = move s; const b = s; }", FC_SCOPE_MOVED,
-        "move 済みの値は使えません", 1, 47) == 0);
+        "move 済みまたは free 済みの値は使えません", 1, 47) == 0);
     CHECK(expect_error("struct Box { s: string; } fn f(b: Box) { const c = move b; const d = move b; }", FC_SCOPE_MOVED,
-        "move 済みの値は使えません", 1, 75) == 0);
+        "move 済みまたは free 済みの値は使えません", 1, 75) == 0);
     /* 分岐の片方で move すると、合流後は move 済み。else の枝では、移動していない */
     CHECK(expect_error("fn f(s: string, c: bool) { if (c) { const t = move s; } const u = move s; }", FC_SCOPE_MOVED,
-        "move 済みの値は使えません", 1, 72) == 0);
+        "move 済みまたは free 済みの値は使えません", 1, 72) == 0);
     CHECK(expect_error("fn f(s: string, c: bool) { if (c) { const t = move s; } else { } const u = s; }", FC_SCOPE_MOVED,
-        "move 済みの値は使えません", 1, 76) == 0);
+        "move 済みまたは free 済みの値は使えません", 1, 76) == 0);
     CHECK(expect_error("fn f(s: string, k: int) { switch (k) { case 1 { const t = move s; } default { } } const u = s; }",
-        FC_SCOPE_MOVED, "move 済みの値は使えません", 1, 93) == 0);
+        FC_SCOPE_MOVED, "move 済みまたは free 済みの値は使えません", 1, 93) == 0);
     /* ループの中で外側の値を move すると、次の周回で使えないので拒否する。位置は move のオペランド */
     CHECK(expect_error("fn f(s: string, c: bool) { while (c) { const t = move s; } }", FC_SCOPE_MOVED,
         "ループの中で外側の値を move すると、次の周回で使えません", 1, 55) == 0);
@@ -719,6 +719,61 @@ static int test_move_ownership(void)
     /* string の field には既定値を書けない。位置は既定値の式 */
     CHECK(expect_error("struct Box { s: string = 1; }", FC_SCOPE_TYPE_MISMATCH,
         "string のフィールドには既定値を書けません", 1, 26) == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_drop_and_free": "自動解放・early return・free の規則を確認する。所有値の解放、return move による引き渡し、free の文の形、free 後の使用と二重の free の拒否を調べる" },
+  "戻り値": [{ "int": "全て期待どおりなら0、失敗なら1" }]
+}
+*/
+static int test_drop_and_free(void)
+{
+    /* 有効: 解放されるだけの所有値、return move での引き渡し、free 後の再代入、分岐の return で抜けた free */
+    CHECK(expect_ok("fn f(s: string) { free(s); }") == 0);
+    CHECK(expect_ok("fn f(s: string) -> int { if (true) { return 0; } return 1; }") == 0);
+    CHECK(expect_ok("fn f(s: string) -> string { return move s; }") == 0);
+    CHECK(expect_ok("fn f(s: string) { const t = move s; free(t); }") == 0);
+    CHECK(expect_ok("fn f(s: string, c: bool) { if (c) { free(s); return; } const u = move s; }") == 0);
+    CHECK(expect_ok("fn f(s: string, c: bool) { free(s); if (c) { } }") == 0);
+    CHECK(expect_ok("fn f(s: string, t: string) { free(s); s = move t; const u = move s; }") == 0);
+    CHECK(expect_ok("struct Box { s: string; } fn f(b: Box) { free(b); }") == 0);
+    /* 利用者が free という名前の関数を宣言したら、組み込みではなく通常の呼び出しになる */
+    CHECK(expect_ok("fn free(a: int) -> int { return a; } fn f(void) { const x = free(1); }") == 0);
+
+    /* 二重の free と、free 後の使用は、使用の位置で拒否する（move と同じ状態） */
+    CHECK(expect_error("fn f(s: string) { free(s); free(s); }", FC_SCOPE_MOVED,
+        "move 済みまたは free 済みの値は使えません", 1, 33) == 0);
+    CHECK(expect_error("fn f(s: string) { free(s); const t = s; }", FC_SCOPE_MOVED,
+        "move 済みまたは free 済みの値は使えません", 1, 38) == 0);
+    CHECK(expect_error("fn f(s: string) { free(s); const t = move s; }", FC_SCOPE_MOVED,
+        "move 済みまたは free 済みの値は使えません", 1, 43) == 0);
+    /* 分岐の片方で free すると、合流後は使えない。return で抜ける枝は合流させない */
+    CHECK(expect_error("fn f(s: string, c: bool) { if (c) { free(s); } const u = s; }", FC_SCOPE_MOVED,
+        "move 済みまたは free 済みの値は使えません", 1, 58) == 0);
+    /* ループの中で外側の値を free すると、次の周回で二重になるので拒否する */
+    CHECK(expect_error("fn f(s: string, c: bool) { while (c) { free(s); } }", FC_SCOPE_MOVED,
+        "ループの中で外側の値を free すると、次の周回で使えません", 1, 45) == 0);
+
+    /* free の対象と形の誤り: Copy の値、名前でない式、引数の個数、式の中の free */
+    CHECK(expect_error("fn f(a: int) { free(a); }", FC_SCOPE_MOVE_INVALID,
+        "free は move-only の値の名前にだけ使えます", 1, 21) == 0);
+    CHECK(expect_error("fn f(s: string) { free(&s); }", FC_SCOPE_MOVE_INVALID,
+        "free は move-only の値の名前にだけ使えます", 1, 24) == 0);
+    CHECK(expect_error("fn f(s: string) { free(s, s); }", FC_SCOPE_ARGUMENT_COUNT,
+        "free は引数を1つだけ取ります", 1, 19) == 0);
+    CHECK(expect_error("fn f(s: string) { free(); }", FC_SCOPE_ARGUMENT_COUNT,
+        "free は引数を1つだけ取ります", 1, 19) == 0);
+    CHECK(expect_error("fn f(s: string) { const t = free(s); }", FC_SCOPE_MOVE_INVALID,
+        "free は文としてだけ使えます", 1, 29) == 0);
+    CHECK(expect_error("fn f(void) { free(zz); }", FC_SCOPE_UNDEFINED,
+        "未定義の名前です", 1, 19) == 0);
+    /* 借用と this は読み取り専用なので、free もできない */
+    CHECK(expect_error("fn f(s: &string) { free(s); }", FC_SCOPE_BORROW_INVALID,
+        "借用は free できません", 1, 25) == 0);
+    CHECK(expect_error("struct User { name: int = 1; } fn User.f(void) { free(this); }", FC_SCOPE_READ_ONLY,
+        "this は読み取り専用なので free できません", 1, 55) == 0);
     return 0;
 }
 
@@ -799,6 +854,9 @@ static int test_borrow_references(void)
 int main(void)
 {
     if (test_move_ownership() != 0) {
+        return 1;
+    }
+    if (test_drop_and_free() != 0) {
         return 1;
     }
     if (test_borrow_references() != 0) {
