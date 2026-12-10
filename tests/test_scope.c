@@ -612,9 +612,8 @@ static int test_method_access(void)
     /* this への代入は、メソッドの中では読み取り専用として拒否する。位置は this */
     CHECK(expect_error("fn User.reset(void) { this = 1; }", FC_SCOPE_READ_ONLY,
         "this は読み取り専用なので代入できません", 1, 23) == 0);
-    /* this.field への代入と move this は、代入先が名前だけという構文の規則と、move が未導入なため構文で拒否する */
+    /* this.field への代入は、代入先が名前だけという構文の規則で拒否する。move this は後の検査で拒否する */
     CHECK(expect_parse_error("struct User { name: int = 1; } fn User.f(void) { this.name = 1; }", "代入先は名前だけです") == 0);
-    CHECK(expect_parse_error("fn User.f(void) { const b = move this; }", "';' が必要です") == 0);
 
     /* 型にないメソッド・field・静的なメソッドは、メンバーの名前の位置で拒否する */
     CHECK(expect_error("struct User { name: int = 1; } fn use(user: User) -> int { return user.nope(); }",
@@ -654,8 +653,80 @@ static int test_method_access(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_move_ownership": "move 式の構文と、move-only の値の移動・使用・分岐・繰り返し・Copy の複製を確認する" },
+  "戻り値": [{ "int": "すべての確認が通れば0、失敗すれば1" }],
+  "補足": ["位置は、拒否した名前・オペランドの範囲の先頭（1行の入力なので列で示す）"]
+}
+*/
+static int test_move_ownership(void)
+{
+    /* 有効: move-only の移動、Copy の複製、再代入の後の使用、分岐の片方だけの移動 */
+    CHECK(expect_ok("fn take(s: string) -> int { const t = move s; const u = move t; return 0; }") == 0);
+    CHECK(expect_ok("fn count(a: int) -> int { const b = a; const c = a; return b + c; }") == 0);
+    CHECK(expect_ok("fn f(s: string) { const t = move s; s = move t; const u = move s; }") == 0);
+    CHECK(expect_ok("fn f(s: string, c: bool) { if (c) { const t = move s; } else { const u = move s; } }") == 0);
+    CHECK(expect_ok("fn f(s: string, c: bool) -> int { if (c) { const t = move s; return 0; } const u = move s; return 1; }") == 0);
+    CHECK(expect_ok("fn f(s: string, c: bool) { while (c) { s = move s; } }") == 0);
+    CHECK(expect_ok("fn f(s: string, k: int) { switch (k) { case 1 { const t = move s; return; } default { const u = move s; } } }") == 0);
+    /* 構造体の構造で判定する: Q は Copy、Box と Pair は move-only。move-only の変数から move-only が生まれる */
+    CHECK(expect_ok("struct Box { s: string; } struct Pair { b: Box; } struct P { x: int; } struct Q { p: P; }"
+        " fn f(q: Q, p: P) -> int { const a = q; const b = q; const c = p; const d = p; return 0; }") == 0);
+    CHECK(expect_ok("struct Box { s: string; } fn f(b: Box) { const c = move b; const d = move c; }") == 0);
+    CHECK(expect_ok("struct Box { s: string; } fn Box.m(void) -> int { return 0; } fn f(b: Box) -> int { return b.m(); }") == 0);
+
+    /* 二重の move と、move 後の使用は、使用の位置で拒否する */
+    CHECK(expect_error("fn f(s: string) { const a = move s; const b = move s; }", FC_SCOPE_MOVED,
+        "move 済みの値は使えません", 1, 52) == 0);
+    CHECK(expect_error("fn f(s: string) { const a = move s; const b = s; }", FC_SCOPE_MOVED,
+        "move 済みの値は使えません", 1, 47) == 0);
+    CHECK(expect_error("struct Box { s: string; } fn f(b: Box) { const c = move b; const d = move b; }", FC_SCOPE_MOVED,
+        "move 済みの値は使えません", 1, 75) == 0);
+    /* 分岐の片方で move すると、合流後は move 済み。else の枝では、移動していない */
+    CHECK(expect_error("fn f(s: string, c: bool) { if (c) { const t = move s; } const u = move s; }", FC_SCOPE_MOVED,
+        "move 済みの値は使えません", 1, 72) == 0);
+    CHECK(expect_error("fn f(s: string, c: bool) { if (c) { const t = move s; } else { } const u = s; }", FC_SCOPE_MOVED,
+        "move 済みの値は使えません", 1, 76) == 0);
+    CHECK(expect_error("fn f(s: string, k: int) { switch (k) { case 1 { const t = move s; } default { } } const u = s; }",
+        FC_SCOPE_MOVED, "move 済みの値は使えません", 1, 93) == 0);
+    /* ループの中で外側の値を move すると、次の周回で使えないので拒否する。位置は move のオペランド */
+    CHECK(expect_error("fn f(s: string, c: bool) { while (c) { const t = move s; } }", FC_SCOPE_MOVED,
+        "ループの中で外側の値を move すると、次の周回で使えません", 1, 55) == 0);
+
+    /* move-only の値を値として使うと、明示の move を求めて名前の位置で拒否する */
+    CHECK(expect_error("fn f(s: string) { const t = s; }", FC_SCOPE_MOVE_REQUIRED,
+        "move-only の値は move で明示してください", 1, 29) == 0);
+    CHECK(expect_error("fn f(s: string) -> int { return s; }", FC_SCOPE_MOVE_REQUIRED,
+        "move-only の値は move で明示してください", 1, 33) == 0);
+    CHECK(expect_error("struct Box { s: string; } struct Pair { b: Box; } fn f(p: Pair) { const c = p; }",
+        FC_SCOPE_MOVE_REQUIRED, "move-only の値は move で明示してください", 1, 77) == 0);
+    CHECK(expect_error("struct Box { s: string; } fn f(b: Box) { const c = b; }", FC_SCOPE_MOVE_REQUIRED,
+        "move-only の値は move で明示してください", 1, 52) == 0);
+
+    /* Copy の値の move、名前でないオペランドの move は、move の対象ではないので拒否する */
+    CHECK(expect_error("fn f(a: int) { const b = move a; }", FC_SCOPE_MOVE_INVALID,
+        "move は move-only の値の名前にだけ使えます", 1, 31) == 0);
+    CHECK(expect_error("fn f(s: string) { const b = move s.x; }", FC_SCOPE_MOVE_INVALID,
+        "move は move-only の値の名前にだけ使えます", 1, 34) == 0);
+    /* this は読み取り専用なので、move もできない */
+    CHECK(expect_error("struct User { name: int = 1; } fn User.f(void) { const b = move this; }", FC_SCOPE_READ_ONLY,
+        "this は読み取り専用なので move できません", 1, 65) == 0);
+
+    /* move-only の field を値として読むことは、部分的な move になるので拒否する。位置は field の名前 */
+    CHECK(expect_error("struct Box { s: string; } fn f(b: Box) -> int { const t = b.s; return 0; }", FC_SCOPE_MOVE_REQUIRED,
+        "move-only のフィールドは値として使えません", 1, 61) == 0);
+    /* string の field には既定値を書けない。位置は既定値の式 */
+    CHECK(expect_error("struct Box { s: string = 1; }", FC_SCOPE_TYPE_MISMATCH,
+        "string のフィールドには既定値を書けません", 1, 26) == 0);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_move_ownership() != 0) {
+        return 1;
+    }
     if (test_struct_fields() != 0) {
         return 1;
     }

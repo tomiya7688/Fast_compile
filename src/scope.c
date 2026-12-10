@@ -43,7 +43,11 @@ typedef struct {
     "in_method": "メソッドの本体を検査中なら1",
     "receiver": "検査中のメソッドの受け手の型名の範囲。`this` の解決先になる",
     "function": "検査中の FUNCTION または METHOD のノード。戻り値型の照合に使う。外側なら NULL。借用であり所有しない",
-    "loop_depth": "検査中の while・for の本体の入れ子の深さ。0なら loop の外で、break・continue を拒否する。検査が進むと、関数の終わりには0に戻る"
+    "loop_depth": "検査中の while・for の本体の入れ子の深さ。0なら loop の外で、break・continue を拒否する。検査が進むと、関数の終わりには0に戻る",
+    "loop_nest": "検査中の while・for の入れ子の深さ（条件・更新・本体を含む）。外側で宣言された値を loop の中で move するのを拒否するために使う",
+    "assigning": "代入の値を検査中なら1。その間だけ、assign_name への `名前 = move 名前` を loop の中でも許す",
+    "assign_name": "assigning が1の時の代入先の名前の範囲。借用であり所有しない",
+    "move_only": "PROGRAM の子ごとの struct の move-only の記録。0は未確定、1は move-only、2は Copy、3は確定中（循環）。確保した領域で、所有する"
   }
 }
 */
@@ -60,7 +64,75 @@ typedef struct {
     FcSpan receiver;
     const FcAstNode *function;
     int loop_depth;
+    int loop_nest;
+    int assigning;
+    FcSpan assign_name;
+    unsigned char *move_only;
 } Checker;
+
+/* 「this」を move した時の説明文。位置は this */
+#define MESSAGE_THIS_MOVE "this は読み取り専用なので move できません"
+
+/* move 済みの値を使った時の説明文。位置は使った名前 */
+#define MESSAGE_MOVED "move 済みの値は使えません"
+
+/* 外側の値を loop の中で move した時の説明文。位置は move する名前 */
+#define MESSAGE_MOVE_IN_LOOP "ループの中で外側の値を move すると、次の周回で使えません"
+
+/* move-only の値を move なしで値として使った時の説明文。位置は使った名前 */
+#define MESSAGE_MOVE_REQUIRED "move-only の値は move で明示してください"
+
+/* move の対象が名前でない、または move-only でない時の説明文。位置は対象 */
+#define MESSAGE_MOVE_INVALID "move は move-only の値の名前にだけ使えます"
+
+/* グローバルの値を move した時の説明文。位置は move する名前。関数ごとの移動の状態を持たないので拒否する */
+#define MESSAGE_MOVE_GLOBAL "グローバルの値は move できません"
+
+/* move-only のフィールドを値として読んだ時の説明文。位置はメンバーの名前 */
+#define MESSAGE_MOVE_FIELD "move-only のフィールドは値として使えません"
+
+/* string のフィールドに既定値を書いた時の説明文。位置は既定値 */
+#define MESSAGE_STRING_DEFAULT "string のフィールドには既定値を書けません"
+
+/* 式の使われ方。値・借用・代入先・move のどれとして使うかを表す */
+typedef enum {
+    USE_VALUE = 0,
+    USE_BORROW,
+    USE_ASSIGN,
+    USE_MOVE
+} UseMode;
+
+/*
+{
+  "責務": { "MoveState": "検査の途中の move 済みの状態を、分岐や繰り返しの前後で保存するために、symbols の添字ごとの moved を持つ" },
+  "フィールド": {
+    "moved": "添字ごとの moved（1なら move 済み）。確保できなければ NULL",
+    "count": "保存した時点の symbol 数"
+  }
+}
+*/
+typedef struct {
+    unsigned char *moved;
+    size_t count;
+} MoveState;
+
+/*
+{
+  "責務": { "type_is_move_only": "型の名前が move-only かを調べる（前方宣言。declare_var より先に使うため、ここで宣言する）" },
+  "引数": { "checker": "検査の状態", "name": "型の名前の範囲" },
+  "戻り値": [{ "int": "move-only なら1、そうでなければ0" }]
+}
+*/
+static int type_is_move_only(Checker *checker, FcSpan name);
+
+/*
+{
+  "責務": { "find_struct_index": "名前に対応する struct を、PROGRAM の子の添字で返す（前方宣言。type_is_move_only より先に使うため、ここで宣言する）" },
+  "引数": { "checker": "検査の状態", "name": "探す型名の範囲" },
+  "戻り値": [{ "size_t": "見つかった添字。見つからなければ PROGRAM の子の数" }]
+}
+*/
+static size_t find_struct_index(const Checker *checker, FcSpan name);
 
 /* 「this」の説明文。メソッドの本体の外で使われた時に使う */
 #define MESSAGE_THIS_OUTSIDE "this はメソッドの中だけで使えます"
@@ -906,6 +978,7 @@ static void record_struct_type(const Checker *checker, const FcAstNode *annotati
   "責務": { "declare_param": "引数の名前を登録し、注釈の型を宣言の型として記録する" },
   "処理": [
     "IDENTを PARAM として登録する。重複なら位置付きで報告する",
+    "注釈の型が move-only（string、または move-only の field を持つ struct）なら、is_move_only を1にする",
     "登録した宣言の type に、引数の注釈の型（組み込みでなければ FC_TYPE_NONE）を書く",
     "注釈の型名が struct・enum の宣言を指すなら、record_struct_type で型の名前を記録する"
   ],
@@ -931,6 +1004,7 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
         symbol->type = param_type(checker, param);
         if (param->child_count == 2 && param->children[1]->kind == FC_AST_TYPE_REF) {
             record_struct_type(checker, param->children[1], symbol);
+            symbol->is_move_only = type_is_move_only(checker, param->children[1]->span);
         }
     }
     return FC_SCOPE_OK;
@@ -1185,12 +1259,47 @@ static FcScopeStatus check_decl_init(Checker *checker, const FcAstNode *node)
 
 /*
 {
+  "責務": { "init_is_move_only": "注釈のない const・var の初期化式から、宣言が move-only かを決める" },
+  "処理": [
+    "初期化式が move 式なら1（move-only の名前だけが移動できるため）",
+    "初期化式が名前の呼び出しで、その名前が関数なら、関数の戻り値の型が move-only かを調べる",
+    "それ以外は0。メソッドの戻り値は、この版では扱わない"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "init": "初期化式のノード"
+  },
+  "戻り値": [{ "int": "move-only なら1、そうでなければ0" }]
+}
+*/
+static int init_is_move_only(Checker *checker, const FcAstNode *init)
+{
+    const FcSymbol *callee;
+    const FcAstNode *ret;
+
+    if (init->kind == FC_AST_MOVE) {
+        return 1;
+    }
+    if (init->kind != FC_AST_CALL || init->children[0]->kind != FC_AST_IDENT) {
+        return 0;
+    }
+    callee = fc_scope_lookup(checker->table, checker->source, init->children[0]->span);
+    if (callee == NULL || callee->kind != FC_SYMBOL_FUNCTION || callee->signature == NULL) {
+        return 0;
+    }
+    ret = return_type_node(callee->signature);
+    return ret != NULL && type_is_move_only(checker, ret->span);
+}
+
+/*
+{
   "責務": { "declare_var": "const・varの宣言の名前を登録し、const の別と宣言の型を記録する" },
   "処理": [
     "宣言の型を、名前を登録する前に決める（右辺が自分の名前を見ないように）",
     "IDENTを kind で登録する。重複なら位置付きで報告する",
     "登録した宣言に is_const と type を書く",
-    "注釈の型名が struct・enum の宣言を指すなら、record_struct_type で型の名前を記録する（GLOBAL は後で check_top_level でも記録する）"
+    "注釈の型名が struct・enum の宣言を指すなら、record_struct_type で型の名前を記録する（GLOBAL は後で check_top_level でも記録する）",
+    "move-only は、注釈があればその型で決め、注釈がなければ init_is_move_only で初期化式から決める。loop_nest には検査中の loop の深さを書く"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -1213,9 +1322,17 @@ static FcScopeStatus declare_var(Checker *checker, const FcAstNode *node, FcSymb
     /* 登録したばかりの宣言は最も内側にあるので、find_symbol はそれを返す */
     symbol = find_symbol(checker->table, checker->source, node->children[0]->span);
     if (symbol != NULL) {
+        const FcAstNode *annotation = decl_annotation(node);
+
         symbol->is_const = is_const_decl(checker->source, node);
         symbol->type = type;
-        record_struct_type(checker, decl_annotation(node), symbol);
+        record_struct_type(checker, annotation, symbol);
+        symbol->loop_nest = checker->loop_nest;
+        if (annotation != NULL) {
+            symbol->is_move_only = type_is_move_only(checker, annotation->span);
+        } else {
+            symbol->is_move_only = init_is_move_only(checker, node->children[node->child_count - 1]);
+        }
     }
     return FC_SCOPE_OK;
 }
@@ -1339,33 +1456,262 @@ static size_t find_method(const Checker *checker, FcSpan receiver, FcSpan name)
 
 /*
 {
-  "責務": { "use_name": "使われているIDENTが、見えている宣言に解決できるかを調べ、解決先を記録する" },
+  "責務": { "struct_is_move_only": "struct が move-only かを、field の型をたどって調べ、結果を checker の記録に残す（同じ struct は1回だけ調べる）" },
+  "処理": [
+    "記録が1なら move-only、2なら Copy として返す",
+    "記録が3なら、循環の途中なので0として返す",
+    "記録が0なら3にして、field の型を順に調べる。1つでも move-only なら結果を1、なければ2として記録する"
+  ],
+  "引数": {
+    "checker": "検査の状態。記録の配列は move_only を使う",
+    "index": "PROGRAM の子の中の struct の添字"
+  },
+  "戻り値": [{ "int": "move-only なら1、そうでなければ0" }],
+  "副作用": { "checker": "記録の配列の該当要素を書き換える" },
+  "補足": ["循環する struct は、循環の途中の値を0として扱う。循環する layout は check_layouts が拒否する"]
+}
+*/
+static int struct_is_move_only(Checker *checker, size_t index)
+{
+    const FcAstNode *item = checker->program->children[index];
+    unsigned char *state = &checker->move_only[index];
+    size_t i;
+    int result = 0;
+
+    if (*state == 1) {
+        return 1;
+    }
+    if (*state != 0) {
+        return 0;
+    }
+    *state = 3;
+    /* 子の0番目は struct の名前なので、1番目から field を調べる */
+    for (i = 1; i < item->child_count && !result; i++) {
+        const FcAstNode *field = item->children[i];
+
+        if (field->kind == FC_AST_FIELD && type_is_move_only(checker, field->children[1]->span)) {
+            result = 1;
+        }
+    }
+    *state = result ? 1 : 2;
+    return result;
+}
+
+/*
+{
+  "責務": { "type_is_move_only": "型の名前が move-only（所有値）かを調べる。string は move-only で、struct は field のどれかが move-only なら move-only" },
+  "処理": [
+    "型の名前が string なら1",
+    "struct でなければ（組み込み・enum・未知の名前）0",
+    "struct なら struct_is_move_only で、記録を使って調べる"
+  ],
+  "引数": {
+    "checker": "検査の状態。struct の記録を書き換えることがある",
+    "name": "型の名前の範囲"
+  },
+  "戻り値": [{ "int": "move-only なら1、そうでなければ0" }]
+}
+*/
+static int type_is_move_only(Checker *checker, FcSpan name)
+{
+    size_t index;
+
+    if (span_text_equals(checker->source, name, "string")) {
+        return 1;
+    }
+    index = find_struct_index(checker, name);
+    if (index == checker->program->child_count) {
+        return 0;
+    }
+    return struct_is_move_only(checker, index);
+}
+
+/*
+{
+  "責務": { "move_state_capture": "現在の symbol ごとの moved を MoveState に保存する" },
+  "処理": [
+    "symbol 数の分の領域を確保する。0件なら NULL のまま",
+    "copy が1なら現在の moved を写し、0なら全部0にする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "state": "保存先。呼び出し前に空の状態（moved が NULL、count が0）であること",
+    "copy": "1なら現在の moved を写し、0なら全部0にする"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。確保に失敗すれば FC_SCOPE_OUT_OF_MEMORY" }],
+  "副作用": { "state": "確保した領域と symbol 数を書く" }
+}
+*/
+static FcScopeStatus move_state_capture(const Checker *checker, MoveState *state, int copy)
+{
+    size_t count = checker->table->symbol_count;
+    size_t i;
+
+    state->moved = NULL;
+    state->count = count;
+    if (count == 0) {
+        return FC_SCOPE_OK;
+    }
+    state->moved = malloc(count);
+    if (state->moved == NULL) {
+        state->count = 0;
+        return FC_SCOPE_OUT_OF_MEMORY;
+    }
+    for (i = 0; i < count; i++) {
+        state->moved[i] = copy ? (unsigned char)checker->table->symbols[i].moved : 0;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "move_state_free": "MoveState が確保した領域を解放し、空の状態に戻す" },
+  "処理": ["moved を解放し、NULL と count 0 にする（NULL でも安全）"],
+  "引数": { "state": "解放する状態" },
+  "戻り値": [],
+  "副作用": { "state": "moved を NULL、count を0にする" }
+}
+*/
+static void move_state_free(MoveState *state)
+{
+    free(state->moved);
+    state->moved = NULL;
+    state->count = 0;
+}
+
+/*
+{
+  "責務": { "move_state_restore": "保存した moved を現在の symbol に書き戻す" },
+  "処理": ["保存した数と現在の symbol 数の小さい方まで、symbols[i].moved を保存した値にする"],
+  "引数": {
+    "checker": "検査の状態",
+    "state": "書き戻す保存済みの状態"
+  },
+  "戻り値": [],
+  "副作用": { "table": "現在の symbol の moved を書き換える" }
+}
+*/
+static void move_state_restore(Checker *checker, const MoveState *state)
+{
+    size_t count = state->count < checker->table->symbol_count ? state->count : checker->table->symbol_count;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        checker->table->symbols[i].moved = state->moved[i];
+    }
+}
+
+/*
+{
+  "責務": { "move_state_merge": "保存した moved を現在の symbol に OR で合流する（どちらかで move 済みなら move 済み）" },
+  "処理": ["保存した数と現在の symbol 数の小さい方まで、symbols[i].moved に保存した値の OR を書く"],
+  "引数": {
+    "checker": "検査の状態",
+    "state": "合流する保存済みの状態"
+  },
+  "戻り値": [],
+  "副作用": { "table": "現在の symbol の moved を書き換える" }
+}
+*/
+static void move_state_merge(Checker *checker, const MoveState *state)
+{
+    size_t count = state->count < checker->table->symbol_count ? state->count : checker->table->symbol_count;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        checker->table->symbols[i].moved = (unsigned char)(checker->table->symbols[i].moved | state->moved[i]);
+    }
+}
+
+/*
+{
+  "責務": { "move_state_join": "2つの保存済みの状態を OR で合流し、dst に書く" },
+  "処理": ["数の小さい方まで、dst.moved[i] に src.moved[i] を OR で書く"],
+  "引数": {
+    "dst": "合流先。src の内容を取り込む",
+    "src": "合流元の保存済みの状態"
+  },
+  "戻り値": [],
+  "副作用": { "dst": "moved を書き換える" }
+}
+*/
+static void move_state_join(MoveState *dst, const MoveState *src)
+{
+    size_t count = dst->count < src->count ? dst->count : src->count;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        dst->moved[i] = (unsigned char)(dst->moved[i] | src->moved[i]);
+    }
+}
+
+/*
+{
+  "責務": { "stmt_exits": "文が、後ろへ流れずに RETURN か CONTINUE で抜けるかを調べる" },
+  "処理": [
+    "RETURN か CONTINUE なら1",
+    "BLOCK なら、最後の子を同じように調べる（空なら0）",
+    "それ以外は0。BREAK は loop の後ろへ流れるので、抜けとは扱わない"
+  ],
+  "引数": { "node": "文のノード。NULLなら0" },
+  "戻り値": [{ "int": "流れずに抜けるなら1、そうでなければ0" }]
+}
+*/
+static int stmt_exits(const FcAstNode *node)
+{
+    if (node == NULL) {
+        return 0;
+    }
+    if (node->kind == FC_AST_RETURN || node->kind == FC_AST_CONTINUE) {
+        return 1;
+    }
+    if (node->kind == FC_AST_BLOCK && node->child_count > 0) {
+        return stmt_exits(node->children[node->child_count - 1]);
+    }
+    return 0;
+}
+
+/*
+{
+  "責務": { "use_name": "使われているIDENTが、見えている宣言に解決できるかを調べ、使い方に応じて move の状態を検査し、解決先を記録する" },
   "処理": [
     "`this` は、メソッドの本体の中なら受け手の型の範囲に解決する。外なら位置付きで拒否する",
+    "`this` を move として使えば読み取り専用として拒否する。値として使い、受け手の型が move-only なら拒否する",
     "true・false は bool のリテラルなので、宣言に解決せず参照にも記録せず通す",
     "それ以外は fc_scope_lookup で探し、見つからなければ位置付きで報告する",
+    "代入先以外で、移動済みの値なら拒否する",
+    "値として使う時、宣言が move-only なら拒否する",
+    "move として使う時、外側の loop で宣言された値は、`名前 = move 名前` の代入でなければ拒否する",
     "解決できた時、参照の一覧があれば使用箇所と解決先を追記する"
   ],
   "引数": {
     "checker": "検査の状態",
-    "ident": "使われているIDENTノード"
+    "ident": "使われているIDENTノード",
+    "mode": "使い方。USE_VALUE は値、USE_BORROW は `.` の左や受け手、USE_ASSIGN は代入先、USE_MOVE は move のオペランド"
   },
-  "戻り値": [{ "FcScopeStatus": "解決できればFC_SCOPE_OK。見えなければFC_SCOPE_UNDEFINED。記録に失敗すればFC_SCOPE_OUT_OF_MEMORY" }],
+  "戻り値": [{ "FcScopeStatus": "解決できればFC_SCOPE_OK。見えなければFC_SCOPE_UNDEFINED。移動済みはFC_SCOPE_MOVED。値の move-only は FC_SCOPE_MOVE_REQUIRED。記録に失敗すればFC_SCOPE_OUT_OF_MEMORY" }],
   "副作用": {
-    "diagnostic": "未定義・メソッド外の this の時に位置と説明を書く",
+    "diagnostic": "拒否した時に位置と説明を書く",
     "references": "解決できた時に1件追記する"
   }
 }
 */
-static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
+static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident, UseMode mode)
 {
     const FcSymbol *found;
-    FcScopeStatus status;
 
     if (span_text_equals(checker->source, ident->span, "this")) {
         if (!checker->in_method) {
             set_diagnostic(checker, ident->span, MESSAGE_THIS_OUTSIDE);
             return FC_SCOPE_UNDEFINED;
+        }
+        if (mode == USE_MOVE) {
+            set_diagnostic(checker, ident->span, MESSAGE_THIS_MOVE);
+            return FC_SCOPE_READ_ONLY;
+        }
+        if (mode == USE_VALUE && type_is_move_only(checker, checker->receiver)) {
+            set_diagnostic(checker, ident->span, MESSAGE_MOVE_REQUIRED);
+            return FC_SCOPE_MOVE_REQUIRED;
         }
         return add_reference(checker, ident->span, checker->receiver, FC_SYMBOL_PARAM);
     }
@@ -1378,8 +1724,74 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
         set_diagnostic(checker, ident->span, MESSAGE_UNDEFINED);
         return FC_SCOPE_UNDEFINED;
     }
-    status = add_reference(checker, ident->span, found->name, found->kind);
-    return status;
+    /* 代入先は値の再初期化なので、move 済みでも拒否しない */
+    if (mode != USE_ASSIGN && found->moved) {
+        set_diagnostic(checker, ident->span, MESSAGE_MOVED);
+        return FC_SCOPE_MOVED;
+    }
+    if (mode == USE_VALUE && found->is_move_only) {
+        set_diagnostic(checker, ident->span, MESSAGE_MOVE_REQUIRED);
+        return FC_SCOPE_MOVE_REQUIRED;
+    }
+    /* `名前 = move 名前` の代入だけは、loop の中でも外側の値を move できる（次の周回の前に再代入される） */
+    if (mode == USE_MOVE && found->loop_nest < checker->loop_nest &&
+        !(checker->assigning && span_same_text(checker->source, checker->assign_name, ident->span))) {
+        set_diagnostic(checker, ident->span, MESSAGE_MOVE_IN_LOOP);
+        return FC_SCOPE_MOVED;
+    }
+    return add_reference(checker, ident->span, found->name, found->kind);
+}
+
+/*
+{
+  "責務": { "move_name": "move 式のオペランドを検査し、名前の値を move 済みにする" },
+  "処理": [
+    "オペランドが名前（IDENT）でなければ、位置付きで拒否する",
+    "bool のリテラルは拒否する",
+    "`this` は use_name に任せて、読み取り専用として拒否させる",
+    "宣言が見えなければ use_name に任せて未定義として拒否させる",
+    "宣言が move-only でなければ拒否する。グローバルの値は、関数ごとの状態を持たないので拒否する",
+    "use_name で move として検査し、成功したら宣言を move 済みにする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "operand": "move 式のオペランドのノード"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。拒否は FC_SCOPE_MOVE_INVALID・FC_SCOPE_READ_ONLY・FC_SCOPE_UNDEFINED・FC_SCOPE_MOVED などの状態" }],
+  "副作用": {
+    "diagnostic": "拒否した時に位置と説明を書く",
+    "table": "成功時に宣言の moved を1にする"
+  }
+}
+*/
+static FcScopeStatus move_name(Checker *checker, const FcAstNode *operand)
+{
+    const FcSymbol *found;
+    FcSymbol *symbol;
+    FcScopeStatus status;
+
+    if (operand->kind != FC_AST_IDENT || is_bool_literal(checker->source, operand->span)) {
+        set_diagnostic(checker, operand->span, MESSAGE_MOVE_INVALID);
+        return FC_SCOPE_MOVE_INVALID;
+    }
+    found = fc_scope_lookup(checker->table, checker->source, operand->span);
+    if (found != NULL && found->kind == FC_SYMBOL_GLOBAL) {
+        set_diagnostic(checker, operand->span, MESSAGE_MOVE_GLOBAL);
+        return FC_SCOPE_MOVE_INVALID;
+    }
+    if (found != NULL && !found->is_move_only) {
+        set_diagnostic(checker, operand->span, MESSAGE_MOVE_INVALID);
+        return FC_SCOPE_MOVE_INVALID;
+    }
+    status = use_name(checker, operand, USE_MOVE);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    symbol = find_symbol(checker->table, checker->source, operand->span);
+    if (symbol != NULL) {
+        symbol->moved = 1;
+    }
+    return FC_SCOPE_OK;
 }
 
 /*
@@ -1411,18 +1823,20 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node);
     "それ以外は型が分からないので何もしない",
     "呼び出しなら、型のメソッドを探す。見つかれば解決先として記録し、なければ拒否する",
     "静的な形で値として読むなら、何もしない（静的な field は後続の作業）",
-    "値として読むなら、型が struct の時だけ field を探す。見つかれば記録し、なければ拒否する"
+    "値として読むなら、型が struct の時だけ field を探す。見つかれば記録し、なければ拒否する",
+    "値として読む field の型が move-only なら、部分的な move は未対応なので、メンバーの位置で拒否する"
   ],
   "引数": {
     "checker": "検査の状態",
     "member": "MEMBERノード。子は左の式とメンバー名（IDENT）の順。左の式は解決済みであること",
-    "is_call": "呼び出す式の位置なら1、値として読む位置なら0"
+    "is_call": "呼び出す式の位置なら1、値として読む位置なら0",
+    "is_value": "値として読む位置（move-only の判定をする）なら1、借用の位置（`.` の左・受け手）なら0"
   },
-  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。メンバーが型にない時は FC_SCOPE_UNDEFINED、メモリ不足は FC_SCOPE_OUT_OF_MEMORY" }],
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。メンバーが型にない時は FC_SCOPE_UNDEFINED、move-only の field を値として読んだ時は FC_SCOPE_MOVE_REQUIRED、メモリ不足は FC_SCOPE_OUT_OF_MEMORY" }],
   "副作用": { "diagnostic": "拒否する時にメンバー名の位置と説明を書く", "references": "解決できた時に1件追記する" }
 }
 */
-static FcScopeStatus check_member(Checker *checker, const FcAstNode *member, int is_call)
+static FcScopeStatus check_member(Checker *checker, const FcAstNode *member, int is_call, int is_value)
 {
     const FcAstNode *left = member->children[0];
     const FcAstNode *name = member->children[1];
@@ -1477,6 +1891,11 @@ static FcScopeStatus check_member(Checker *checker, const FcAstNode *member, int
         const FcAstNode *field = item->children[i];
 
         if (field->kind == FC_AST_FIELD && span_same_text(checker->source, field->children[0]->span, name->span)) {
+            /* move-only の field は、部分的な move を避けるため、値として読むのを拒否する */
+            if (is_value && type_is_move_only(checker, field->children[1]->span)) {
+                set_diagnostic(checker, name->span, MESSAGE_MOVE_FIELD);
+                return FC_SCOPE_MOVE_REQUIRED;
+            }
             return add_reference(checker, name->span, field->children[0]->span, FC_SYMBOL_FIELD);
         }
     }
@@ -1491,10 +1910,42 @@ static FcScopeStatus check_member(Checker *checker, const FcAstNode *member, int
 
 /*
 {
-  "責務": { "resolve_callee": "呼び出す式を解決する。`.` の形なら、左の式を解決してから、メンバーを呼び出しとして解決する" },
+  "責務": { "resolve_borrow": "借用の位置（`.` の左・メソッドの受け手）の式を検査する。名前は移動せず、移動済みかだけを調べる" },
+  "処理": [
+    "IDENTは USE_BORROW で使用として検査する",
+    "MEMBERは左を resolve_borrow で検査し、check_member を借用として呼ぶ（値の制限はかけない）",
+    "それ以外は式として resolve_expr で検査する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "式のノード"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。失敗はその状態" }]
+}
+*/
+static FcScopeStatus resolve_borrow(Checker *checker, const FcAstNode *node)
+{
+    FcScopeStatus status;
+
+    if (node->kind == FC_AST_IDENT) {
+        return use_name(checker, node, USE_BORROW);
+    }
+    if (node->kind == FC_AST_MEMBER) {
+        status = resolve_borrow(checker, node->children[0]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        return check_member(checker, node, 0, 0);
+    }
+    return resolve_expr(checker, node);
+}
+
+/*
+{
+  "責務": { "resolve_callee": "呼び出す式を解決する。`.` の形なら、受け手を借用として解決してから、メンバーを呼び出しとして解決する" },
   "処理": [
     "`.` の形でなければ、式として解決する",
-    "`.` の形なら、左の式を解決し、check_member で呼び出しとして解決する"
+    "`.` の形なら、受け手を resolve_borrow で解決し、check_member で呼び出しとして解決する"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -1510,20 +1961,21 @@ static FcScopeStatus resolve_callee(Checker *checker, const FcAstNode *callee)
     if (callee->kind != FC_AST_MEMBER) {
         return resolve_expr(checker, callee);
     }
-    status = resolve_expr(checker, callee->children[0]);
+    status = resolve_borrow(checker, callee->children[0]);
     if (status != FC_SCOPE_OK) {
         return status;
     }
-    return check_member(checker, callee, 1);
+    return check_member(checker, callee, 1, 0);
 }
 
 /*
 {
   "責務": { "resolve_expr": "式の中で使われている名前を検査する。二項演算は子の検査の後に両辺の型を照合する" },
   "処理": [
-    "IDENTは使用として検査する",
-    "MEMBERは左の式を検査し、check_member で左の型が分かる時だけメンバーを解決する",
+    "IDENTは値としての使用として検査する。move-only の値は move なしでは拒否する",
+    "MEMBERは左の式を resolve_borrow で検査し、check_member で値として解決する。move-only の field は拒否する",
     "CALLは呼び出す式を resolve_callee で解決し、引数を順に検査してから check_call で照合する",
+    "MOVEは、オペランドを move_name で検査し、値を move 済みにする",
     "QUALIFIED・MODULE_PATHは検査しない（別のpackageの名前は後段）",
     "BINARYは子の式を検査した後、check_binary_operands で両辺の型を照合する",
     "それ以外は子の式を順に検査する"
@@ -1545,13 +1997,15 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
     }
     switch (node->kind) {
     case FC_AST_IDENT:
-        return use_name(checker, node);
+        return use_name(checker, node, USE_VALUE);
     case FC_AST_MEMBER:
-        status = resolve_expr(checker, node->children[0]);
+        status = resolve_borrow(checker, node->children[0]);
         if (status != FC_SCOPE_OK) {
             return status;
         }
-        return check_member(checker, node, 0);
+        return check_member(checker, node, 0, 1);
+    case FC_AST_MOVE:
+        return move_name(checker, node->children[0]);
     case FC_AST_QUALIFIED:
     case FC_AST_MODULE_PATH:
         return FC_SCOPE_OK;
@@ -1657,9 +2111,10 @@ static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
   "責務": { "resolve_assign": "代入の代入先と値を検査する。const への代入と型の合わない代入を拒否する" },
   "処理": [
     "メソッドの中で代入先が this なら、読み取り専用として代入先の位置で拒否する",
-    "代入先の名前を使用として検査し、参照を記録する",
+    "代入先の名前を USE_ASSIGN で検査し、参照を記録する。代入先が move 済みでも拒否しない",
     "代入先が const なら、代入先の位置で拒否する",
-    "値の式の名前を検査する",
+    "値の式の名前を、代入先を記録した状態で検査する（`代入先 = move 代入先` を loop の中で許すため）",
+    "値の検査が成功したら、代入先を move 済みでなくする（再初期化）",
     "代入先の型が決まっていれば、値の推論の型と照合し、整数リテラルだけの値は代入先の型の範囲で検査する"
   ],
   "引数": {
@@ -1682,7 +2137,7 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
         set_diagnostic(checker, target->span, MESSAGE_THIS_READONLY);
         return FC_SCOPE_READ_ONLY;
     }
-    status = use_name(checker, target);
+    status = use_name(checker, target, USE_ASSIGN);
     if (status != FC_SCOPE_OK) {
         return status;
     }
@@ -1691,9 +2146,17 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
         set_diagnostic(checker, target->span, MESSAGE_CONST_REASSIGN);
         return FC_SCOPE_CONST_REASSIGN;
     }
+    /* 値の中の `代入先 = move 代入先` を loop の中でも許すため、代入先を記録してから値を検査する */
+    checker->assigning = 1;
+    checker->assign_name = target->span;
     status = resolve_expr(checker, value);
+    checker->assigning = 0;
     if (status != FC_SCOPE_OK) {
         return status;
+    }
+    /* 値が入るので、代入先は move 済みではなくなる */
+    if (symbol != NULL) {
+        symbol->moved = 0;
     }
     if (symbol != NULL && !is_assignable(symbol->type, infer_expr(checker, value))) {
         set_diagnostic(checker, value->span, MESSAGE_ASSIGN_TYPE);
@@ -1712,7 +2175,8 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
     "対象の式の名前を解決し、check_switch_target で対象の型を調べる",
     "CASE は、値の式の名前を解決してから check_case_label で定数性・範囲・重複を調べ、その後で本体を検査する",
     "DEFAULT は本体を検査し、2つ目以降は拒否する",
-    "loop_depth は変えない（switch は loop ではない）"
+    "loop_depth は変えない（switch は loop ではない）",
+    "各 arm は switch の前の move の状態から検査し、RETURN・CONTINUE で抜けない arm を OR で合流する。default がなければ前の状態も合流する"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -1726,6 +2190,9 @@ static FcScopeStatus resolve_switch(Checker *checker, const FcAstNode *node)
 {
     FcTypeKind target = FC_TYPE_NONE;
     FcScopeStatus status;
+    MoveState before = { NULL, 0 };
+    MoveState joined = { NULL, 0 };
+    MoveState arm_state = { NULL, 0 };
     int has_default = 0;
     size_t i;
 
@@ -1736,30 +2203,114 @@ static FcScopeStatus resolve_switch(Checker *checker, const FcAstNode *node)
     if (status != FC_SCOPE_OK) {
         return status;
     }
-    for (i = 1; i < node->child_count; i++) {
+    /* 各 arm は、switch の前の move の状態から始める。流れてくる arm の状態を OR で合流する */
+    status = move_state_capture(checker, &before, 1);
+    if (status == FC_SCOPE_OK) {
+        status = move_state_capture(checker, &joined, 0);
+    }
+    for (i = 1; i < node->child_count && status == FC_SCOPE_OK; i++) {
         const FcAstNode *arm = node->children[i];
+        const FcAstNode *body;
 
+        move_state_restore(checker, &before);
         if (arm->kind == FC_AST_CASE) {
+            body = arm->children[1];
             status = resolve_expr(checker, arm->children[0]);
             if (status == FC_SCOPE_OK) {
                 status = check_case_label(checker, node, i, target);
             }
             if (status == FC_SCOPE_OK) {
-                status = resolve_stmt(checker, arm->children[1]);
+                status = resolve_stmt(checker, body);
             }
         } else {
             if (has_default) {
                 set_diagnostic(checker, arm->span, MESSAGE_DEFAULT_DUPLICATE);
-                return FC_SCOPE_DUPLICATE_CASE;
+                status = FC_SCOPE_DUPLICATE_CASE;
+                break;
             }
             has_default = 1;
-            status = resolve_stmt(checker, arm->children[0]);
+            body = arm->children[0];
+            status = resolve_stmt(checker, body);
         }
-        if (status != FC_SCOPE_OK) {
-            return status;
+        if (status == FC_SCOPE_OK && !stmt_exits(body)) {
+            status = move_state_capture(checker, &arm_state, 1);
+            if (status == FC_SCOPE_OK) {
+                move_state_join(&joined, &arm_state);
+                move_state_free(&arm_state);
+            }
         }
     }
-    return FC_SCOPE_OK;
+    /* default がなければ、どの arm も選ばれない場合の流れ（switch の前の状態）も合流する */
+    if (status == FC_SCOPE_OK && !has_default) {
+        move_state_join(&joined, &before);
+    }
+    if (status == FC_SCOPE_OK) {
+        move_state_restore(checker, &joined);
+    }
+    move_state_free(&before);
+    move_state_free(&joined);
+    move_state_free(&arm_state);
+    return status;
+}
+
+/*
+{
+  "責務": { "resolve_if": "if の条件と、then・else の文を検査し、流れてくる分岐の move の状態を合流する" },
+  "処理": [
+    "条件式を検査し、check_condition で bool と照合する",
+    "分岐の前の move の状態を保存する",
+    "then と else（あれば）を、同じ前の状態から順に検査する。RETURN・CONTINUE で抜ける分岐は合流しない",
+    "else がなければ、条件が偽の時の流れ（前の状態）も合流する",
+    "合流した状態を、現在の状態として書き戻す"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "IFノード。子は条件・then・省略可能な else の順"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。失敗はその状態" }],
+  "副作用": { "table": "symbol の moved を合流した状態にする" }
+}
+*/
+static FcScopeStatus resolve_if(Checker *checker, const FcAstNode *node)
+{
+    MoveState before = { NULL, 0 };
+    MoveState joined = { NULL, 0 };
+    MoveState arm_state = { NULL, 0 };
+    FcScopeStatus status = resolve_expr(checker, node->children[0]);
+    size_t i;
+
+    if (status == FC_SCOPE_OK) {
+        status = check_condition(checker, node->children[0]);
+    }
+    if (status == FC_SCOPE_OK) {
+        status = move_state_capture(checker, &before, 1);
+    }
+    if (status == FC_SCOPE_OK) {
+        status = move_state_capture(checker, &joined, 0);
+    }
+    for (i = 1; i < node->child_count && status == FC_SCOPE_OK; i++) {
+        const FcAstNode *arm = node->children[i];
+
+        move_state_restore(checker, &before);
+        status = resolve_stmt(checker, arm);
+        if (status == FC_SCOPE_OK && !stmt_exits(arm)) {
+            status = move_state_capture(checker, &arm_state, 1);
+            if (status == FC_SCOPE_OK) {
+                move_state_join(&joined, &arm_state);
+                move_state_free(&arm_state);
+            }
+        }
+    }
+    if (status == FC_SCOPE_OK && node->child_count == 2) {
+        move_state_join(&joined, &before);
+    }
+    if (status == FC_SCOPE_OK) {
+        move_state_restore(checker, &joined);
+    }
+    move_state_free(&before);
+    move_state_free(&joined);
+    move_state_free(&arm_state);
+    return status;
 }
 
 /*
@@ -1769,7 +2320,8 @@ static FcScopeStatus resolve_switch(Checker *checker, const FcAstNode *node)
     "BLOCKは内側のスコープを開いて本体を検査する",
     "VAR_DECLは初期化式と注釈の型の検査の後に登録する",
     "ASSIGNは代入先の名前を使用として検査し、const への代入と型の照合を行い、その後に式を検査する",
-    "IF・WHILE・FORは、条件式を check_condition で bool と照合してから、内側のブロックを順に検査する",
+    "IFは resolve_if で検査し、分岐ごとの move の状態を合流する",
+    "WHILE・FORは、条件式を check_condition で bool と照合してから、内側のブロックを順に検査する。条件・更新・本体は loop_nest を1つ増やして検査し、終わりの状態は前の状態と合流する",
     "WHILE・FORの本体は loop_depth を1つ増やして検査し、BREAK・CONTINUEは loop_depth が0なら拒否する",
     "SWITCHは resolve_switch で検査する。対象の型・case 値の定数性・範囲・重複を調べ、loop_depth は変えない",
     "FORは初期化の宣言を、条件・更新・本体から見えるスコープに入れる"
@@ -1784,7 +2336,7 @@ static FcScopeStatus resolve_switch(Checker *checker, const FcAstNode *node)
 static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
 {
     FcScopeStatus status;
-    size_t i;
+    MoveState before = { NULL, 0 };
 
     if (node == NULL) {
         return FC_SCOPE_OK;
@@ -1820,32 +2372,27 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
         }
         return resolve_expr(checker, node->children[0]);
     case FC_AST_IF:
-        status = resolve_expr(checker, node->children[0]);
-        if (status == FC_SCOPE_OK) {
-            status = check_condition(checker, node->children[0]);
-        }
-        if (status != FC_SCOPE_OK) {
-            return status;
-        }
-        for (i = 1; i < node->child_count; i++) {
-            status = resolve_stmt(checker, node->children[i]);
-            if (status != FC_SCOPE_OK) {
-                return status;
-            }
-        }
-        return FC_SCOPE_OK;
+        return resolve_if(checker, node);
     case FC_AST_WHILE:
+        /* 条件と本体は loop の中として検査する。0回の流れも含めて、終わりの状態は前の状態との合流になる */
+        checker->loop_nest++;
         status = resolve_expr(checker, node->children[0]);
         if (status == FC_SCOPE_OK) {
             status = check_condition(checker, node->children[0]);
         }
-        if (status != FC_SCOPE_OK) {
-            return status;
+        if (status == FC_SCOPE_OK) {
+            status = move_state_capture(checker, &before, 1);
         }
-        /* 本体は loop の中として検査する */
-        checker->loop_depth++;
-        status = resolve_stmt(checker, node->children[1]);
-        checker->loop_depth--;
+        if (status == FC_SCOPE_OK) {
+            checker->loop_depth++;
+            status = resolve_stmt(checker, node->children[1]);
+            checker->loop_depth--;
+        }
+        checker->loop_nest--;
+        if (status == FC_SCOPE_OK) {
+            move_state_merge(checker, &before);
+        }
+        move_state_free(&before);
         return status;
     case FC_AST_FOR:
         /* 子は初期化・条件・更新・本体の4つ。初期化の宣言は for の内側のスコープに入る */
@@ -1854,11 +2401,16 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
             return status;
         }
         status = resolve_stmt(checker, node->children[0]);
+        /* 条件・更新・本体は loop の中として検査する */
+        checker->loop_nest++;
         if (status == FC_SCOPE_OK) {
             status = resolve_expr(checker, node->children[1]);
         }
         if (status == FC_SCOPE_OK) {
             status = check_condition(checker, node->children[1]);
+        }
+        if (status == FC_SCOPE_OK) {
+            status = move_state_capture(checker, &before, 1);
         }
         if (status == FC_SCOPE_OK) {
             status = resolve_stmt(checker, node->children[2]);
@@ -1869,6 +2421,11 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
             status = resolve_stmt(checker, node->children[3]);
             checker->loop_depth--;
         }
+        checker->loop_nest--;
+        if (status == FC_SCOPE_OK) {
+            move_state_merge(checker, &before);
+        }
+        move_state_free(&before);
         if (status != FC_SCOPE_OK) {
             return status;
         }
@@ -1993,9 +2550,10 @@ static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
 
 /*
 {
-  "責務": { "check_field_type": "struct の field の型名を検査する。組み込みの型、または宣言済みの struct・enum だけを通す" },
+  "責務": { "check_field_type":"struct の field の型名を検査する。組み込みの型、string、または宣言済みの struct・enum だけを通す" },
   "処理": [
     "組み込みの型なら void 以外を通す（void は拒否する）",
+    "string は組み込みの move-only の型として通す",
     "組み込みでない名前は、トップレベルの名前の表から探す（宣言の順は問わない）",
     "見つからなければ未定義、型（struct・enum）でなければ型の名前ではないとして拒否する",
     "見つかった型の使用は、解決先の宣言と組で参照の一覧に記録する"
@@ -2018,6 +2576,10 @@ static FcScopeStatus check_field_type(Checker *checker, const FcAstNode *type)
         return FC_SCOPE_TYPE_MISMATCH;
     }
     if (kind != FC_TYPE_NONE) {
+        return FC_SCOPE_OK;
+    }
+    /* string は組み込みの move-only の型で、field の型として使える */
+    if (span_text_equals(checker->source, type->span, "string")) {
         return FC_SCOPE_OK;
     }
     /* 組み込みでない型名は、宣言の順に関係なく登録済みの名前から探す */
@@ -2074,6 +2636,7 @@ static FcScopeStatus check_member_name(Checker *checker, const FcAstNode *node, 
 {
   "責務": { "check_field_default": "struct の field の既定値の型と範囲を検査する" },
   "処理": [
+    "field の型が string なら、move-only なので既定値を書けないとして既定値の位置で拒否する",
     "既定値が型名や関数名そのものなら、値ではないので拒否する",
     "field の型が組み込みなら、既定値の型を is_assignable で照合し、整数リテラルは check_untyped_range で範囲を検査する",
     "field の型が struct・enum（組み込みでない）なら、既定値の型が組み込みの型と分かる時だけ拒否する。未確定の式は省く"
@@ -2091,6 +2654,12 @@ static FcScopeStatus check_field_default(Checker *checker, const FcAstNode *fiel
     const FcAstNode *init = field->children[2];
     FcTypeKind declared = fc_type_from_name(checker->source, field->children[1]->span);
     ExprType value = infer_expr(checker, init);
+
+    /* string は move-only なので、既定値（値の複製）を書けない */
+    if (span_text_equals(checker->source, field->children[1]->span, "string")) {
+        set_diagnostic(checker, init->span, MESSAGE_STRING_DEFAULT);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
 
     /* 名前が型や関数を指す時は値ではないので、既定値に使えない */
     if (init->kind == FC_AST_IDENT) {
@@ -2522,6 +3091,9 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     table->symbols[table->symbol_count].type = FC_TYPE_NONE;
     table->symbols[table->symbol_count].signature = NULL;
     table->symbols[table->symbol_count].has_struct_type = 0;
+    table->symbols[table->symbol_count].is_move_only = 0;
+    table->symbols[table->symbol_count].moved = 0;
+    table->symbols[table->symbol_count].loop_nest = 0;
     table->symbol_count += 1;
     return FC_SCOPE_OK;
 }
@@ -2575,8 +3147,18 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
     checker.receiver.end.offset = 0;
     checker.function = NULL;
     checker.loop_depth = 0;
+    checker.loop_nest = 0;
+    checker.assigning = 0;
+    checker.assign_name.start.offset = 0;
+    checker.assign_name.end.offset = 0;
     checker.table = fc_scope_table_new();
     if (checker.table == NULL) {
+        return FC_SCOPE_OUT_OF_MEMORY;
+    }
+    /* struct ごとの move-only の記録。0で初期化し、子が0件でも確保できるように1件多く取る */
+    checker.move_only = calloc(program->child_count + 1, 1);
+    if (checker.move_only == NULL) {
+        fc_scope_table_free(checker.table);
         return FC_SCOPE_OUT_OF_MEMORY;
     }
 
@@ -2593,6 +3175,7 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
     }
 
     free(checker.methods);
+    free(checker.move_only);
     fc_scope_table_free(checker.table);
     return status;
 }

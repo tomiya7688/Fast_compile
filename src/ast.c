@@ -176,6 +176,7 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_MEMBER: return "MEMBER";
     case FC_AST_CALL: return "CALL";
     case FC_AST_EXPR_STMT: return "EXPR_STMT";
+    case FC_AST_MOVE: return "MOVE";
     default: return "UNKNOWN";
     }
 }

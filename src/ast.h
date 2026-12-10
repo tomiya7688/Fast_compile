@@ -50,7 +50,8 @@ typedef enum {
     "QUALIFIED: 子は MODULE_PATH と IDENT（シンボル名）の順。`package.file::symbol` の形",
     "MEMBER: 子は左の式と IDENT（メンバー名）の順。値の `.` を表す",
     "CALL: 子は呼び出す式と、引数の式の列",
-    "EXPR_STMT: 子は式1つ。式だけの文（`;` で終わる）"
+    "EXPR_STMT: 子は式1つ。式だけの文（`;` で終わる）",
+    "MOVE: 子はオペランド1つ（移動する式）。範囲は move から、オペランドの終わりまで"
   ]
 }
 */
@@ -87,7 +88,8 @@ typedef enum {
     FC_AST_QUALIFIED,
     FC_AST_MEMBER,
     FC_AST_CALL,
-    FC_AST_EXPR_STMT
+    FC_AST_EXPR_STMT,
+    FC_AST_MOVE
 } FcAstKind;
 
 /*

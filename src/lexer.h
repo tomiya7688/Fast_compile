@@ -255,7 +255,8 @@ typedef enum {
     FC_TOKEN_KW_DEFAULT,
     FC_TOKEN_KW_BREAK,
     FC_TOKEN_KW_CONTINUE,
-    FC_TOKEN_KW_IMPORT
+    FC_TOKEN_KW_IMPORT,
+    FC_TOKEN_KW_MOVE
 } FcTokenKind;
 
 /*

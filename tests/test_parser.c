@@ -570,8 +570,37 @@ static int test_error_robustness(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_move_expression": "move を予約語として字句にし、前置の式 MOVE（子はオペランド1つ）として構文木に作ることを確認する" },
+  "戻り値": [{ "int": "すべての確認が通れば0、失敗すれば1" }]
+}
+*/
+static int test_move_expression(void)
+{
+    FcDiagnostic diagnostic;
+    FcAstNode *program;
+
+    /* move は予約語なので、初期化式の先頭に置ける。MOVE の範囲は move から、オペランドの終わりまで */
+    CHECK(expect_dump("const b = move s;",
+        "PROGRAM 1:1-1:18\n"
+        "  VAR_DECL 1:1-1:18\n"
+        "    IDENT 1:7-1:8\n"
+        "    MOVE 1:11-1:17\n"
+        "      IDENT 1:16-1:17\n") == 0);
+
+    /* move を名前として使うと、予約語なので構文で拒否する */
+    program = parse_text("const move = 1;", &diagnostic);
+    CHECK(program == NULL);
+    fc_ast_free(program);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_move_expression() != 0) {
+        return 1;
+    }
     if (test_minimal_functions() != 0) {
         return 1;
     }

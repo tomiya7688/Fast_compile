@@ -170,7 +170,8 @@ static FcTokenKind classify_word(const unsigned char *word, size_t length)
         {"default", FC_TOKEN_KW_DEFAULT},
         {"break", FC_TOKEN_KW_BREAK},
         {"continue", FC_TOKEN_KW_CONTINUE},
-        {"import", FC_TOKEN_KW_IMPORT}
+        {"import", FC_TOKEN_KW_IMPORT},
+        {"move", FC_TOKEN_KW_MOVE}
     };
     size_t i;
 
@@ -361,6 +362,7 @@ const char *fc_token_kind_name(FcTokenKind kind)
     case FC_TOKEN_KW_BREAK: return "KW_BREAK";
     case FC_TOKEN_KW_CONTINUE: return "KW_CONTINUE";
     case FC_TOKEN_KW_IMPORT: return "KW_IMPORT";
+    case FC_TOKEN_KW_MOVE: return "KW_MOVE";
     default: return "UNKNOWN";
     }
 }

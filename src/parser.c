@@ -598,8 +598,9 @@ static FcAstNode *parse_postfix(Parser *p, FcAstNode *left)
 
 /*
 {
-  "責務": { "parse_unary": "単項演算子（! ~ + -）を読み、括弧・単項の式にする" },
+  "責務": { "parse_unary": "単項演算子（! ~ + -）と前置の move を読み、括弧・単項・MOVE の式にする" },
   "処理": [
+    "move なら、オペランドを再帰的に読んでMOVE（子はオペランド1つ）を作る",
     "単項演算子でなければparse_primaryに任せる",
     "演算子の位置を持つOPERATORを作り、オペランドを再帰的に読んでUNARYにする"
   ],
@@ -615,6 +616,27 @@ static FcAstNode *parse_unary(Parser *p)
     FcAstNode *op;
     FcAstNode *operand;
     FcAstNode *node;
+
+    /* move は前置の式で、オペランドの名前を移動する。名前かどうかは検査が判断する */
+    if (p->current.kind == FC_TOKEN_KW_MOVE) {
+        advance(p);
+        operand = parse_unary(p);
+        if (operand == NULL) {
+            return NULL;
+        }
+        span.end = operand->span.end;
+        node = new_node(p, FC_AST_MOVE, span);
+        if (node == NULL) {
+            fc_ast_free(operand);
+            return NULL;
+        }
+        /* add_child は失敗時に子を解放するので、未追加の子だけを個別に扱う */
+        if (add_child(p, node, operand) != 0) {
+            fc_ast_free(node);
+            return NULL;
+        }
+        return node;
+    }
 
     if (p->current.kind != FC_TOKEN_BANG && p->current.kind != FC_TOKEN_TILDE
         && p->current.kind != FC_TOKEN_MINUS && p->current.kind != FC_TOKEN_PLUS) {
