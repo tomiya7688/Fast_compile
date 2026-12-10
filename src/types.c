@@ -277,11 +277,8 @@ FcTypeStatus fc_check_var_literals(const FcSource *source, const FcAstNode *node
     return FC_TYPE_OK;
 }
 
-/* 定数式の値。符号と絶対値で表す。絶対値は uint64 に収まる範囲だけを持つ */
-typedef struct {
-    int negative;
-    uint64_t magnitude;
-} ConstValue;
+/* 定数式の値。公開の FcConstInt と同じ表し方を使う */
+typedef FcConstInt ConstValue;
 
 /* 定数式の1回の演算の結果。未決定は除数が定数の0の除算と剰余 */
 typedef enum {
@@ -599,4 +596,47 @@ FcTypeStatus fc_check_const_expr(const FcSource *source, const FcAstNode *expr, 
         return FC_TYPE_OK;
     }
     return eval_const(source, expr, target, &value, &is_constant, diagnostic);
+}
+
+/*
+{
+  "責務": { "fc_eval_const_int": "整数の定数式の値を、宣言型の範囲で求める。定数でない式は定数でないと返す" },
+  "処理": [
+    "引数の不備（NULL）は FC_TYPE_INVALID_ARGUMENT とする",
+    "is_constant を0にしてから eval_const で評価する",
+    "定数と判定された時だけ、結果の値を書き込む"
+  ],
+  "引数": {
+    "source": "ソース",
+    "expr": "評価する式のノード",
+    "target": "整数型。式の範囲の検査に使う",
+    "value": "定数の値の書き込み先",
+    "is_constant": "定数なら1、そうでなければ0を書く",
+    "diagnostic": "範囲外の時に位置と文言を書く"
+  },
+  "戻り値": [{ "FcTypeStatus": "範囲内・定数でない式は FC_TYPE_OK。範囲外は FC_TYPE_OUT_OF_RANGE、数値型でない整数リテラルは FC_TYPE_NOT_INTEGER、引数不正は FC_TYPE_INVALID_ARGUMENT" }],
+  "副作用": { "diagnostic": "範囲外の時に文言と位置を書く" }
+}
+*/
+FcTypeStatus fc_eval_const_int(const FcSource *source, const FcAstNode *expr, FcTypeKind target, FcConstInt *value,
+    int *is_constant, FcDiagnostic *diagnostic)
+{
+    ConstValue result = {0, 0};
+    int constant = 0;
+    FcTypeStatus status;
+
+    if (source == NULL || expr == NULL || value == NULL || is_constant == NULL) {
+        return FC_TYPE_INVALID_ARGUMENT;
+    }
+    *is_constant = 0;
+    status = eval_const(source, expr, target, &result, &constant, diagnostic);
+    if (status != FC_TYPE_OK) {
+        return status;
+    }
+    /* 定数と判定された時だけ値を書く。定数でない式の値は意味を持たない */
+    if (constant) {
+        *value = result;
+        *is_constant = 1;
+    }
+    return FC_TYPE_OK;
 }

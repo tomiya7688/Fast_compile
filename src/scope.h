@@ -10,7 +10,7 @@
 
 /*
 {
-  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名・const への再代入・型の不一致・定数式の範囲外・関数の署名の不正・引数の個数・戻り値の有無・loop の外の break や continue を区別する" }
+  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名・const への再代入・型の不一致・定数式の範囲外・関数の署名の不正・引数の個数・戻り値の有無・loop の外の break や continue・非定数の case 値・case の値や default の重複を区別する" }
 }
 */
 typedef enum {
@@ -25,7 +25,9 @@ typedef enum {
     FC_SCOPE_INVALID_SIGNATURE,
     FC_SCOPE_ARGUMENT_COUNT,
     FC_SCOPE_RETURN_MISMATCH,
-    FC_SCOPE_OUTSIDE_LOOP
+    FC_SCOPE_OUTSIDE_LOOP,
+    FC_SCOPE_NOT_CONSTANT,
+    FC_SCOPE_DUPLICATE_CASE
 } FcScopeStatus;
 
 /*
@@ -231,7 +233,9 @@ void fc_reference_list_free(FcReferenceList *list);
     "呼び出す名前が関数に解決された時は、引数の個数と各引数の型を宣言と照合する",
     "MEMBERの右側・MODULE_PATH・QUALIFIEDは検査しない（別のpackageの名前は後段で扱う）",
     "if・while・for の条件式は、型が bool と分かる時だけ通す（整数や整数の式は拒否し、型が決まらない式は省く）",
-    "break・continue は、最内側の while・for の本体の中だけで通す（外側なら拒否する）"
+    "break・continue は、最内側の while・for の本体の中だけで通す（外側なら拒否する）",
+    "switch の対象は、整数型と分かる時だけ通す（bool・小数型・void は拒否し、型が決まらない式は省く）",
+    "switch の case 値は定数の整数式だけ通し、対象の型の範囲で検査する。同じ値の2つ目と2つ目の default は拒否する"
   ],
   "引数": {
     "source": "ASTの元になったソース",
@@ -239,7 +243,7 @@ void fc_reference_list_free(FcReferenceList *list);
     "references": "解決した使用箇所を追記する一覧。NULLなら記録しない。呼び出し前に0初期化しておく",
     "diagnostic": "エラー時の書込み先。NULLでも動くが、エラーの理由は分からなくなる"
   },
-  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED、const への代入はFC_SCOPE_CONST_REASSIGN、型の不一致はFC_SCOPE_TYPE_MISMATCH、定数式の範囲外はFC_SCOPE_OUT_OF_RANGE、void の引数型・main の形はFC_SCOPE_INVALID_SIGNATURE、引数の個数はFC_SCOPE_ARGUMENT_COUNT、return の値の有無はFC_SCOPE_RETURN_MISMATCH、loop の外の break・continue はFC_SCOPE_OUTSIDE_LOOP、条件式の型が bool でないものは FC_SCOPE_TYPE_MISMATCH（いずれもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED、const への代入はFC_SCOPE_CONST_REASSIGN、型の不一致はFC_SCOPE_TYPE_MISMATCH、定数式の範囲外はFC_SCOPE_OUT_OF_RANGE、void の引数型・main の形はFC_SCOPE_INVALID_SIGNATURE、引数の個数はFC_SCOPE_ARGUMENT_COUNT、return の値の有無はFC_SCOPE_RETURN_MISMATCH、loop の外の break・continue はFC_SCOPE_OUTSIDE_LOOP、条件式の型が bool でないものは FC_SCOPE_TYPE_MISMATCH、switch の対象が整数型でないものも FC_SCOPE_TYPE_MISMATCH、非定数の case 値は FC_SCOPE_NOT_CONSTANT、case の値の重複と2つ目の default は FC_SCOPE_DUPLICATE_CASE（いずれもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
   "副作用": {
     "diagnostic": "重複・未定義・const への代入・型の不一致の時に、位置と説明を書き込む。メモリ不足では書かない",
     "references": "使用箇所が解決できた時に1件ずつ追記する（失敗した検査の分は残してよい）"

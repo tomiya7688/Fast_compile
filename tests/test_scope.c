@@ -446,6 +446,52 @@ static int test_control_conditions(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_switch_cases": "switch の対象の型、case 値の定数性・範囲・重複、default の個数を確認する" },
+  "戻り値": [{ "int": "全てのテストが通れば0、失敗すれば1" }]
+}
+*/
+static int test_switch_cases(void)
+{
+    /* 許可: 整数の対象、定数の整数式の case、default の省略、case 0個 */
+    CHECK(expect_ok("fn f(void) { switch (1) { case 1 { } case 2 { } default { } } }") == 0);
+    CHECK(expect_ok("fn f(void) { switch (1) { case 1 { } } }") == 0);
+    CHECK(expect_ok("fn f(void) { switch (1) { default { } } }") == 0);
+    CHECK(expect_ok("fn f(void) { switch (1) { } }") == 0);
+    CHECK(expect_ok("fn f(a: int) { switch (a) { case 1 { } case -1 { } } }") == 0);
+    CHECK(expect_ok("fn f(a: int) { switch (a) { case 1 + 2 { } case 4 * 2 { } } }") == 0);
+    CHECK(expect_ok("fn f(void) { var b: byte = 0; switch (b) { case 255 { } } }") == 0);
+    /* 対象の型が決まらない式（関数呼び出し）は対象の型を検査しない */
+    CHECK(expect_ok("fn g(void) -> int { return 1; } fn f(void) { switch (g()) { case 1 { } } }") == 0);
+    /* 対象が bool なら拒否する（対象の位置） */
+    CHECK(expect_error("fn f(void) { switch (true) { case 1 { } } }", FC_SCOPE_TYPE_MISMATCH,
+        "switch対象は整数型・enum・stringのいずれかでなければなりません", 1, 22) == 0);
+    /* 非定数の case 値は拒否する（名前・呼び出し・比較・名前を含む算術） */
+    CHECK(expect_error("fn f(a: int) { switch (a) { case a { } } }", FC_SCOPE_NOT_CONSTANT,
+        "case値は定数の整数式でなければなりません", 1, 34) == 0);
+    CHECK(expect_error("fn g(void) -> int { return 1; } fn f(void) { switch (1) { case g() { } } }",
+        FC_SCOPE_NOT_CONSTANT, "case値は定数の整数式でなければなりません", 1, 64) == 0);
+    CHECK(expect_error("fn f(void) { switch (1) { case 1 == 1 { } } }", FC_SCOPE_NOT_CONSTANT,
+        "case値は定数の整数式でなければなりません", 1, 32) == 0);
+    CHECK(expect_error("fn f(a: int) { switch (1) { case a + 1 { } } }", FC_SCOPE_NOT_CONSTANT,
+        "case値は定数の整数式でなければなりません", 1, 34) == 0);
+    /* 同じ値の case は2つ目を重複として拒否する（算術の結果と単項マイナスも値で比べる） */
+    CHECK(expect_error("fn f(void) { switch (1) { case 1 { } case 1 { } } }", FC_SCOPE_DUPLICATE_CASE,
+        "case の値が重複しています", 1, 43) == 0);
+    CHECK(expect_error("fn f(void) { switch (1) { case 1 { } case 2 - 1 { } } }", FC_SCOPE_DUPLICATE_CASE,
+        "case の値が重複しています", 1, 43) == 0);
+    CHECK(expect_error("fn f(a: int) { switch (a) { case -1 { } case -1 { } } }", FC_SCOPE_DUPLICATE_CASE,
+        "case の値が重複しています", 1, 46) == 0);
+    /* default は1つだけ */
+    CHECK(expect_error("fn f(void) { switch (1) { default { } default { } } }", FC_SCOPE_DUPLICATE_CASE,
+        "default は switch の中に1つだけ置けます", 1, 39) == 0);
+    /* 対象の型の範囲を超える case 値は拒否する */
+    CHECK(expect_error("fn f(void) { var b: byte = 0; switch (b) { case 256 { } } }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 49) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_scope_accepts() != 0) {
@@ -476,6 +522,9 @@ int main(void)
         return 1;
     }
     if (test_control_conditions() != 0) {
+        return 1;
+    }
+    if (test_switch_cases() != 0) {
         return 1;
     }
     printf("test_scope: ok\n");

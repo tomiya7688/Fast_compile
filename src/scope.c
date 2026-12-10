@@ -184,6 +184,10 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 #define MESSAGE_CONDITION_NOT_BOOL "条件式は bool でなければなりません"
 /* loop の外で break・continue を使った時の説明文 */
 #define MESSAGE_OUTSIDE_LOOP "break と continue は loop の中だけで使えます"
+#define MESSAGE_SWITCH_TARGET "switch対象は整数型・enum・stringのいずれかでなければなりません"
+#define MESSAGE_CASE_NOT_CONSTANT "case値は定数の整数式でなければなりません"
+#define MESSAGE_CASE_DUPLICATE "case の値が重複しています"
+#define MESSAGE_DEFAULT_DUPLICATE "default は switch の中に1つだけ置けます"
 
 /*
 {
@@ -628,6 +632,125 @@ static FcScopeStatus check_condition(Checker *checker, const FcAstNode *node)
     if (value.untyped || value.type != FC_TYPE_BOOL) {
         set_diagnostic(checker, node->span, MESSAGE_CONDITION_NOT_BOOL);
         return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_switch_target": "switch の対象の型を求め、整数型か未確定かを調べる" },
+  "処理": [
+    "infer_expr で対象の型を求め、その型を type に書く",
+    "未確定なら成功とする（enum・string・関数呼び出しなど）",
+    "整数型（整数リテラルの untyped を含む）なら成功とする",
+    "bool・小数型・void などは、対象の位置で拒否する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "target": "switch の対象の式のノード",
+    "type": "対象の型の書き込み先。未確定なら FC_TYPE_NONE"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。整数型でない既知の型は FC_SCOPE_TYPE_MISMATCH" }],
+  "副作用": { "diagnostic": "拒否した時に対象の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_switch_target(Checker *checker, const FcAstNode *target, FcTypeKind *type)
+{
+    ExprType value = infer_expr(checker, target);
+
+    *type = value.type;
+    if (value.type == FC_TYPE_NONE || fc_type_is_integer(value.type)) {
+        return FC_SCOPE_OK;
+    }
+    set_diagnostic(checker, target->span, MESSAGE_SWITCH_TARGET);
+    return FC_SCOPE_TYPE_MISMATCH;
+}
+
+/*
+{
+  "責務": { "const_case_value": "case 値の式を定数の整数式として評価し、値と定数性を求める" },
+  "処理": [
+    "対象の型が決まっていればその型の範囲で、未確定なら long の範囲で fc_eval_const_int を呼ぶ",
+    "範囲外なら FC_SCOPE_OUT_OF_RANGE を返す（説明は評価の側が書く）",
+    "定数でなければ、式の位置に非定数の説明を書き、FC_SCOPE_NOT_CONSTANT を返す",
+    "定数なら値を value に書いて成功とする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "label": "case 値の式のノード",
+    "target": "対象の型。未確定は FC_TYPE_NONE",
+    "value": "定数の値の書き込み先。定数の時だけ有効"
+  },
+  "戻り値": [{ "FcScopeStatus": "定数なら FC_SCOPE_OK。非定数は FC_SCOPE_NOT_CONSTANT、範囲外は FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "非定数または範囲外の時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus const_case_value(Checker *checker, const FcAstNode *label, FcTypeKind target, FcConstInt *value)
+{
+    FcTypeKind range = target == FC_TYPE_NONE ? FC_TYPE_LONG : target;
+    FcTypeStatus status;
+    int is_constant = 0;
+
+    status = fc_eval_const_int(checker->source, label, range, value, &is_constant, checker->diagnostic);
+    if (status == FC_TYPE_OUT_OF_RANGE) {
+        return FC_SCOPE_OUT_OF_RANGE;
+    }
+    if (status != FC_TYPE_OK) {
+        return FC_SCOPE_INVALID_ARGUMENT;
+    }
+    if (!is_constant) {
+        set_diagnostic(checker, label->span, MESSAGE_CASE_NOT_CONSTANT);
+        return FC_SCOPE_NOT_CONSTANT;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_case_label": "switch の index 番目の case 値を、定数性・範囲・重複について検査する" },
+  "処理": [
+    "const_case_value で、この case 値が定数の整数式か、対象の型の範囲に収まるかを調べる",
+    "それより前の case 値を同じ方法で評価し、符号と絶対値が一致するものがあれば重複として拒否する",
+    "重複の説明は、後の case 値の位置に書く"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "SWITCHノード。子は対象の式と CASE・DEFAULT の列",
+    "index": "検査する CASE の子の添字",
+    "target": "対象の型。未確定は FC_TYPE_NONE"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。非定数は FC_SCOPE_NOT_CONSTANT、範囲外は FC_SCOPE_OUT_OF_RANGE、重複は FC_SCOPE_DUPLICATE_CASE" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" },
+  "補足": ["前の case 値は、より前の添字の検査で定数と確かめ済みである"]
+}
+*/
+static FcScopeStatus check_case_label(Checker *checker, const FcAstNode *node, size_t index, FcTypeKind target)
+{
+    const FcAstNode *label = node->children[index]->children[0];
+    FcConstInt value;
+    FcConstInt earlier;
+    FcScopeStatus status;
+    size_t j;
+
+    status = const_case_value(checker, label, target, &value);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    /* 前にある CASE の値と比べる。DEFAULT は値を持たないので除く */
+    for (j = 1; j < index; j++) {
+        const FcAstNode *arm = node->children[j];
+
+        if (arm->kind != FC_AST_CASE) {
+            continue;
+        }
+        status = const_case_value(checker, arm->children[0], target, &earlier);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        if (earlier.negative == value.negative && earlier.magnitude == value.magnitude) {
+            set_diagnostic(checker, label->span, MESSAGE_CASE_DUPLICATE);
+            return FC_SCOPE_DUPLICATE_CASE;
+        }
     }
     return FC_SCOPE_OK;
 }
@@ -1319,6 +1442,63 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
 
 /*
 {
+  "責務": { "resolve_switch": "switch の対象と各 CASE・DEFAULT を検査する" },
+  "処理": [
+    "対象の式の名前を解決し、check_switch_target で対象の型を調べる",
+    "CASE は、値の式の名前を解決してから check_case_label で定数性・範囲・重複を調べ、その後で本体を検査する",
+    "DEFAULT は本体を検査し、2つ目以降は拒否する",
+    "loop_depth は変えない（switch は loop ではない）"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "SWITCHノード。子は対象の式と CASE・DEFAULT の列"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。各検査の失敗はその状態（診断は各検査が書く）" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus resolve_switch(Checker *checker, const FcAstNode *node)
+{
+    FcTypeKind target = FC_TYPE_NONE;
+    FcScopeStatus status;
+    int has_default = 0;
+    size_t i;
+
+    status = resolve_expr(checker, node->children[0]);
+    if (status == FC_SCOPE_OK) {
+        status = check_switch_target(checker, node->children[0], &target);
+    }
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    for (i = 1; i < node->child_count; i++) {
+        const FcAstNode *arm = node->children[i];
+
+        if (arm->kind == FC_AST_CASE) {
+            status = resolve_expr(checker, arm->children[0]);
+            if (status == FC_SCOPE_OK) {
+                status = check_case_label(checker, node, i, target);
+            }
+            if (status == FC_SCOPE_OK) {
+                status = resolve_stmt(checker, arm->children[1]);
+            }
+        } else {
+            if (has_default) {
+                set_diagnostic(checker, arm->span, MESSAGE_DEFAULT_DUPLICATE);
+                return FC_SCOPE_DUPLICATE_CASE;
+            }
+            has_default = 1;
+            status = resolve_stmt(checker, arm->children[0]);
+        }
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "resolve_stmt": "文の中で使われている名前を検査し、宣言を登録する" },
   "処理": [
     "BLOCKは内側のスコープを開いて本体を検査する",
@@ -1326,7 +1506,7 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
     "ASSIGNは代入先の名前を使用として検査し、const への代入と型の照合を行い、その後に式を検査する",
     "IF・WHILE・FORは、条件式を check_condition で bool と照合してから、内側のブロックを順に検査する",
     "WHILE・FORの本体は loop_depth を1つ増やして検査し、BREAK・CONTINUEは loop_depth が0なら拒否する",
-    "SWITCHは、対象・式・内側のブロックを順に検査する（loop_depth は変えない）",
+    "SWITCHは resolve_switch で検査する。対象の型・case 値の定数性・範囲・重複を調べ、loop_depth は変えない",
     "FORは初期化の宣言を、条件・更新・本体から見えるスコープに入れる"
   ],
   "引数": {
@@ -1430,27 +1610,7 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
         fc_scope_leave(checker->table);
         return FC_SCOPE_OK;
     case FC_AST_SWITCH:
-        status = resolve_expr(checker, node->children[0]);
-        if (status != FC_SCOPE_OK) {
-            return status;
-        }
-        for (i = 1; i < node->child_count; i++) {
-            const FcAstNode *arm = node->children[i];
-
-            if (arm->kind == FC_AST_CASE) {
-                status = resolve_expr(checker, arm->children[0]);
-                if (status != FC_SCOPE_OK) {
-                    return status;
-                }
-                status = resolve_stmt(checker, arm->children[1]);
-            } else {
-                status = resolve_stmt(checker, arm->children[0]);
-            }
-            if (status != FC_SCOPE_OK) {
-                return status;
-            }
-        }
-        return FC_SCOPE_OK;
+        return resolve_switch(checker, node);
     case FC_AST_BREAK:
     case FC_AST_CONTINUE:
         /* 最内側の loop の中だけで使える。外側なら位置付きで拒否する */
