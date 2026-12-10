@@ -203,6 +203,12 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 /* struct が自分自身を値として直接または間接に含む時の説明文 */
 #define MESSAGE_RECURSIVE_LAYOUT "struct は自分自身を値として含めません（直接・間接の再帰 layout）"
 
+/* enum の値の式が定数の整数式でない時の説明文 */
+#define MESSAGE_ENUM_NOT_CONSTANT "enum の値は定数の整数式でなければなりません"
+
+/* 同じ enum に同じ名前の値を2回宣言した時の説明文 */
+#define MESSAGE_ENUM_DUPLICATE "同じ enum に同じ名前の値を2回宣言できません"
+
 /* 再帰 layout の検査で、STRUCT がまだ調べられていない状態 */
 #define LAYOUT_UNVISITED 0
 
@@ -691,24 +697,26 @@ static FcScopeStatus check_switch_target(Checker *checker, const FcAstNode *targ
 
 /*
 {
-  "責務": { "const_case_value": "case 値の式を定数の整数式として評価し、値と定数性を求める" },
+  "責務": { "const_case_value": "case 値・enum の値の式を定数の整数式として評価し、値と定数性を求める" },
   "処理": [
     "対象の型が決まっていればその型の範囲で、未確定なら long の範囲で fc_eval_const_int を呼ぶ",
     "範囲外なら FC_SCOPE_OUT_OF_RANGE を返す（説明は評価の側が書く）",
-    "定数でなければ、式の位置に非定数の説明を書き、FC_SCOPE_NOT_CONSTANT を返す",
+    "定数でなければ、式の位置に message の説明を書き、FC_SCOPE_NOT_CONSTANT を返す",
     "定数なら値を value に書いて成功とする"
   ],
   "引数": {
     "checker": "検査の状態",
-    "label": "case 値の式のノード",
+    "label": "case 値・enum の値の式のノード",
     "target": "対象の型。未確定は FC_TYPE_NONE",
-    "value": "定数の値の書き込み先。定数の時だけ有効"
+    "value": "定数の値の書き込み先。定数の時だけ有効",
+    "message": "非定数の時に式の位置へ書く説明文"
   },
   "戻り値": [{ "FcScopeStatus": "定数なら FC_SCOPE_OK。非定数は FC_SCOPE_NOT_CONSTANT、範囲外は FC_SCOPE_OUT_OF_RANGE" }],
   "副作用": { "diagnostic": "非定数または範囲外の時に位置と説明を書く" }
 }
 */
-static FcScopeStatus const_case_value(Checker *checker, const FcAstNode *label, FcTypeKind target, FcConstInt *value)
+static FcScopeStatus const_case_value(Checker *checker, const FcAstNode *label, FcTypeKind target, FcConstInt *value,
+    const char *message)
 {
     FcTypeKind range = target == FC_TYPE_NONE ? FC_TYPE_LONG : target;
     FcTypeStatus status;
@@ -722,7 +730,7 @@ static FcScopeStatus const_case_value(Checker *checker, const FcAstNode *label, 
         return FC_SCOPE_INVALID_ARGUMENT;
     }
     if (!is_constant) {
-        set_diagnostic(checker, label->span, MESSAGE_CASE_NOT_CONSTANT);
+        set_diagnostic(checker, label->span, message);
         return FC_SCOPE_NOT_CONSTANT;
     }
     return FC_SCOPE_OK;
@@ -755,7 +763,7 @@ static FcScopeStatus check_case_label(Checker *checker, const FcAstNode *node, s
     FcScopeStatus status;
     size_t j;
 
-    status = const_case_value(checker, label, target, &value);
+    status = const_case_value(checker, label, target, &value, MESSAGE_CASE_NOT_CONSTANT);
     if (status != FC_SCOPE_OK) {
         return status;
     }
@@ -766,7 +774,7 @@ static FcScopeStatus check_case_label(Checker *checker, const FcAstNode *node, s
         if (arm->kind != FC_AST_CASE) {
             continue;
         }
-        status = const_case_value(checker, arm->children[0], target, &earlier);
+        status = const_case_value(checker, arm->children[0], target, &earlier, MESSAGE_CASE_NOT_CONSTANT);
         if (status != FC_SCOPE_OK) {
             return status;
         }
@@ -1794,21 +1802,24 @@ static FcScopeStatus check_field_type(Checker *checker, const FcAstNode *type)
 
 /*
 {
-  "責務": { "check_field_name": "struct の field の名前が、同じ struct の前の field と重複しないかを検査する" },
+  "責務": { "check_member_name": "struct の field や enum の値の名前が、同じ宣言の前の同種の子と重複しないかを検査する" },
   "処理": [
-    "添字0は struct の名前なので、その後ろの FIELD のうち、この field より前のものと綴りを比べる",
-    "一致すれば重複として、この field の名前の位置に説明を書く"
+    "添字0は宣言の名前なので、その後ろの子のうち、この子より前で kind が同じものと綴りを比べる",
+    "一致すれば重複として、この子の名前の位置に message の説明を書く"
   ],
   "引数": {
     "checker": "検査の状態",
-    "node": "STRUCTノード。子は struct の名前（IDENT）と FIELD の列",
-    "index": "検査する FIELD の添字（1以上）"
+    "node": "STRUCT または ENUM のノード。子は宣言の名前（IDENT）と、その後ろの子の列",
+    "index": "検査する子の添字（1以上）",
+    "kind": "比べる子の種類（FIELD または ENUM_MEMBER）",
+    "message": "重複の時に書く説明文"
   },
   "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK、重複は FC_SCOPE_DUPLICATE" }],
   "副作用": { "diagnostic": "重複の時に位置と説明を書く" }
 }
 */
-static FcScopeStatus check_field_name(Checker *checker, const FcAstNode *node, size_t index)
+static FcScopeStatus check_member_name(Checker *checker, const FcAstNode *node, size_t index, FcAstKind kind,
+    const char *message)
 {
     const FcAstNode *name = node->children[index]->children[0];
     size_t j;
@@ -1816,9 +1827,9 @@ static FcScopeStatus check_field_name(Checker *checker, const FcAstNode *node, s
     for (j = 1; j < index; j++) {
         const FcAstNode *earlier = node->children[j];
 
-        if (earlier->kind == FC_AST_FIELD
+        if (earlier->kind == kind
             && span_same_text(checker->source, earlier->children[0]->span, name->span)) {
-            set_diagnostic(checker, name->span, MESSAGE_FIELD_DUPLICATE);
+            set_diagnostic(checker, name->span, message);
             return FC_SCOPE_DUPLICATE;
         }
     }
@@ -1877,7 +1888,7 @@ static FcScopeStatus check_field_default(Checker *checker, const FcAstNode *fiel
   "処理": [
     "FIELD以外（struct の名前）は検査せず成功とする",
     "型名を check_field_type で検査する",
-    "同名を check_field_name で検査する",
+    "同名を check_member_name（FIELD・同じ struct の前の field）で検査する",
     "既定値があれば、名前を解決してから check_field_default で検査する"
   ],
   "引数": {
@@ -1901,7 +1912,7 @@ static FcScopeStatus check_struct_field(Checker *checker, const FcAstNode *node,
     if (status != FC_SCOPE_OK) {
         return status;
     }
-    status = check_field_name(checker, node, index);
+    status = check_member_name(checker, node, index, FC_AST_FIELD, MESSAGE_FIELD_DUPLICATE);
     if (status != FC_SCOPE_OK) {
         return status;
     }
@@ -2037,11 +2048,36 @@ static FcScopeStatus check_layouts(Checker *checker)
 
 /*
 {
+  "責務": { "check_enum_value": "enum の値1つの式を、int の範囲の定数の整数式として検査する" },
+  "処理": [
+    "値の式を const_case_value で int の範囲の定数の整数式として評価する",
+    "非定数・範囲外は、そのまま失敗の状態を返す"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "ENUMノード。子は enum の名前（IDENT）と ENUM_MEMBER の列",
+    "index": "検査する ENUM_MEMBER の添字（1以上）"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。非定数は FC_SCOPE_NOT_CONSTANT、範囲外は FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "失敗の時に位置と説明を書く" },
+  "補足": ["値の式に現れる名前の解決は呼び出し側が先に行う。値そのものは保存しない（参照の作業で扱う）"]
+}
+*/
+static FcScopeStatus check_enum_value(Checker *checker, const FcAstNode *node, size_t index)
+{
+    const FcAstNode *member = node->children[index];
+    FcConstInt value;
+
+    return const_case_value(checker, member->children[1], FC_TYPE_INT, &value, MESSAGE_ENUM_NOT_CONSTANT);
+}
+
+/*
+{
   "責務": { "check_top_level": "トップレベルの宣言の中身を検査する" },
   "処理": [
     "FUNCTIONは、main の形を検査してから本体を検査する",
     "FUNCTION・METHODは本体を検査する",
-    "STRUCTはfieldの型・同名・既定値を、ENUMは値の式を検査する",
+    "STRUCTはfieldの型・同名・既定値を、ENUMは値の式の名前・定数性・範囲を検査する",
     "VAR_DECLは初期化式を検査し、注釈と初期化式の型を照合する（名前は登録済み）"
   ],
   "引数": {
@@ -2078,7 +2114,16 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
             const FcAstNode *member = node->children[i];
 
             if (member->kind == FC_AST_ENUM_MEMBER) {
+                /* 同名は式の名前の解決より先に調べ、後の値の未定義の名前で重複が隠れないようにする */
+                status = check_member_name(checker, node, i, FC_AST_ENUM_MEMBER, MESSAGE_ENUM_DUPLICATE);
+                if (status != FC_SCOPE_OK) {
+                    return status;
+                }
                 status = resolve_expr(checker, member->children[1]);
+                if (status != FC_SCOPE_OK) {
+                    return status;
+                }
+                status = check_enum_value(checker, node, i);
                 if (status != FC_SCOPE_OK) {
                     return status;
                 }

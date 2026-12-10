@@ -492,6 +492,48 @@ static int test_switch_cases(void)
     return 0;
 }
 
+/* enum の値の明示整数値・定数性・int の範囲と、同じ enum 内の値の名前の重複を検査することを確認する */
+static int test_enum_members(void)
+{
+    /* 正しい値：明示値・int の範囲の両端・定数の演算・別の enum での同じ名前・同じ整数値 */
+    CHECK(expect_ok("enum E { A = 0, B = 1 }") == 0);
+    CHECK(expect_ok("enum E { A = -2147483648, B = 2147483647 }") == 0);
+    CHECK(expect_ok("enum E { A = -1 + 3, B = 10 % 4 }") == 0);
+    CHECK(expect_ok("enum E { A = 0 } enum F { A = 1 }") == 0);
+    CHECK(expect_ok("enum E { A = 1, B = 1 }") == 0);
+    CHECK(expect_ok("const A = 1; enum E { A = 0 }") == 0);
+    /* 同じ enum の中で同じ名前の値は2つ目の名前の位置で拒否する */
+    CHECK(expect_error("enum E { A = 1, A = 2 }", FC_SCOPE_DUPLICATE,
+        "同じ enum に同じ名前の値を2回宣言できません", 1, 17) == 0);
+    /* int の範囲外の整数リテラル・定数式の結果は拒否する */
+    CHECK(expect_error("enum E { A = 2147483648 }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 14) == 0);
+    CHECK(expect_error("enum E { A = -2147483649 }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 15) == 0);
+    CHECK(expect_error("enum E { A = 2147483647 + 1 }", FC_SCOPE_OUT_OF_RANGE,
+        "定数式の結果が型の範囲外です", 1, 14) == 0);
+    /* 値の式は定数の整数式だけ。名前・小数・bool・型名は非定数として拒否する */
+    CHECK(expect_error("var x = 1; enum E { A = x }", FC_SCOPE_NOT_CONSTANT,
+        "enum の値は定数の整数式でなければなりません", 1, 25) == 0);
+    CHECK(expect_error("const K = 1; enum E { A = K }", FC_SCOPE_NOT_CONSTANT,
+        "enum の値は定数の整数式でなければなりません", 1, 27) == 0);
+    CHECK(expect_error("enum E { A = 1 < 2 }", FC_SCOPE_NOT_CONSTANT,
+        "enum の値は定数の整数式でなければなりません", 1, 14) == 0);
+    CHECK(expect_error("enum E { A = true }", FC_SCOPE_NOT_CONSTANT,
+        "enum の値は定数の整数式でなければなりません", 1, 14) == 0);
+    CHECK(expect_error("enum E { A = E }", FC_SCOPE_NOT_CONSTANT,
+        "enum の値は定数の整数式でなければなりません", 1, 14) == 0);
+    /* 値の式の未定義の名前は、未定義の名前として拒否する */
+    CHECK(expect_error("enum E { A = Foo }", FC_SCOPE_UNDEFINED, "未定義の名前です", 1, 14) == 0);
+    /* 同名の重複は、後の値の未定義の名前より先に拒否する */
+    CHECK(expect_error("enum E { A = 1, A = Foo }", FC_SCOPE_DUPLICATE,
+        "同じ enum に同じ名前の値を2回宣言できません", 1, 17) == 0);
+    /* ビット演算・シフトは、この版の定数評価器が畳み込まないので非定数として拒否する */
+    CHECK(expect_error("enum F { A = 1 << 0 }", FC_SCOPE_NOT_CONSTANT,
+        "enum の値は定数の整数式でなければなりません", 1, 14) == 0);
+    return 0;
+}
+
 /* struct の field の型・同名・既定値と、直接・間接の再帰 layout を検査することを確認する */
 static int test_struct_fields(void)
 {
@@ -579,6 +621,9 @@ int main(void)
         return 1;
     }
     if (test_switch_cases() != 0) {
+        return 1;
+    }
+    if (test_enum_members() != 0) {
         return 1;
     }
     printf("test_scope: ok\n");
