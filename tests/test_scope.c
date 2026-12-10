@@ -209,10 +209,14 @@ static int test_references(void)
     /* this は受け手の型の範囲に解決される */
     CHECK(check_text("struct P { x: int = 1; } fn P.get(void) -> int { return this.x; }", &references, &diagnostic, &status) == 0);
     CHECK(status == FC_SCOPE_OK);
-    CHECK(references.count == 1);
+    CHECK(references.count == 2);
     CHECK(references.items[0].use.start.offset == 56);
     CHECK(references.items[0].declaration.start.offset == 28);
     CHECK(references.items[0].kind == FC_SYMBOL_PARAM);
+    /* this.x の x は、受け手の struct の field として記録する */
+    CHECK(references.items[1].use.start.offset == 61);
+    CHECK(references.items[1].declaration.start.offset == 11);
+    CHECK(references.items[1].kind == FC_SYMBOL_FIELD);
     fc_reference_list_free(&references);
 
     /* 一覧を解放しても二度目の解放は安全 */
@@ -585,9 +589,77 @@ static int test_struct_fields(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_method_access": "this の読み取り専用、`.` による field・メソッドの解決、静的な呼び出し、field とメソッドの同名を確認する" },
+  "戻り値": [{ "int": "すべて期待どおりなら0、違えば1" }]
+}
+*/
+static int test_method_access(void)
+{
+    FcReferenceList references = {NULL, 0, 0};
+    FcDiagnostic diagnostic;
+    FcScopeStatus status;
+    size_t i;
+    int found_method = 0;
+
+    /* 有効：this.field、this.method()、引数の型による user.method()、型名による静的な呼び出し、列挙型の静的な呼び出し */
+    CHECK(expect_ok("struct User { name: int = 1; } fn User.print(void) -> int { return this.name; }"
+        " fn User.twice(void) -> int { return this.print(); } fn use(user: User) -> int { return user.print(); }"
+        " fn all(void) -> int { return User.print(); }") == 0);
+    CHECK(expect_ok("enum E { A = 0 } fn E.m(void) -> int { return 1; } fn all(void) -> int { return E.m(); }") == 0);
+
+    /* this への代入は、メソッドの中では読み取り専用として拒否する。位置は this */
+    CHECK(expect_error("fn User.reset(void) { this = 1; }", FC_SCOPE_READ_ONLY,
+        "this は読み取り専用なので代入できません", 1, 23) == 0);
+    /* this.field への代入と move this は、代入先が名前だけという構文の規則と、move が未導入なため構文で拒否する */
+    CHECK(expect_parse_error("struct User { name: int = 1; } fn User.f(void) { this.name = 1; }", "代入先は名前だけです") == 0);
+    CHECK(expect_parse_error("fn User.f(void) { const b = move this; }", "';' が必要です") == 0);
+
+    /* 型にないメソッド・field・静的なメソッドは、メンバーの名前の位置で拒否する */
+    CHECK(expect_error("struct User { name: int = 1; } fn use(user: User) -> int { return user.nope(); }",
+        FC_SCOPE_UNDEFINED, "型にそのメソッドはありません", 1, 72) == 0);
+    CHECK(expect_error("struct User { name: int = 1; } fn User.f(void) -> int { return this.nope; }",
+        FC_SCOPE_UNDEFINED, "型にそのフィールドはありません", 1, 69) == 0);
+    CHECK(expect_error("struct User { name: int = 1; } fn User.f(void) -> int { return this.nope(); }",
+        FC_SCOPE_UNDEFINED, "型にそのメソッドはありません", 1, 69) == 0);
+    CHECK(expect_error("struct User { name: int = 1; } fn all(void) -> int { return User.nope(); }",
+        FC_SCOPE_UNDEFINED, "型にそのメソッドはありません", 1, 66) == 0);
+
+    /* 宣言より前の global の型名も、struct の宣言の後で記録されて解決される */
+    CHECK(expect_ok("var g: P = 1; struct P { x: int = 1; } fn P.m(void) -> int { return 1; } fn f(void) -> int { return g.m(); }") == 0);
+    CHECK(expect_error("var g: P = 1; struct P { x: int = 1; } fn P.m(void) -> int { return 1; } fn f(void) -> int { return g.nope(); }",
+        FC_SCOPE_UNDEFINED, "型にそのメソッドはありません", 1, 103) == 0);
+    /* メソッドを呼び出しの形以外で読むと、メソッドだと説明する */
+    CHECK(expect_error("struct P { x: int = 1; } fn P.m(void) -> int { return this.m; }", FC_SCOPE_UNDEFINED,
+        "メソッドは呼び出しの形で使います", 1, 60) == 0);
+
+    /* 同じ struct で、field と同じ名前のメソッドは作れない。メソッドの名前の位置を指す */
+    CHECK(expect_error("struct User { name: int = 1; } fn User.name(void) -> int { return 1; }",
+        FC_SCOPE_DUPLICATE, "同じ型に同じ名前の field とメソッドは作れません", 1, 40) == 0);
+
+    /* 解決したメソッドの呼び出しは、メソッドの名前を解決先として参照の一覧に記録する */
+    CHECK(check_text("struct User { name: int = 1; } fn User.print(void) -> int { return 1; }"
+        " fn use(user: User) -> int { return user.print(); }", &references, &diagnostic, &status) == 0);
+    CHECK(status == FC_SCOPE_OK);
+    for (i = 0; i < references.count; i++) {
+        if (references.items[i].kind == FC_SYMBOL_METHOD) {
+            found_method = 1;
+            CHECK(references.items[i].declaration.start.column == 40);
+            CHECK(references.items[i].use.start.column == 113);
+        }
+    }
+    CHECK(found_method == 1);
+    fc_reference_list_free(&references);
+    return 0;
+}
+
 int main(void)
 {
     if (test_struct_fields() != 0) {
+        return 1;
+    }
+    if (test_method_access() != 0) {
         return 1;
     }
     if (test_scope_accepts() != 0) {

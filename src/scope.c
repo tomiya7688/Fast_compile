@@ -68,6 +68,21 @@ typedef struct {
 /* 同じ型に同名のメソッドを2回宣言した時の説明文 */
 #define MESSAGE_METHOD_DUPLICATE "同じ型に同じ名前のメソッドを2回宣言できません"
 
+/* メソッドの中で this に代入した時の説明文。位置は this */
+#define MESSAGE_THIS_READONLY "this は読み取り専用なので代入できません"
+
+/* 型にない field を読んだ時の説明文。位置はメンバーの名前 */
+#define MESSAGE_NO_FIELD "型にそのフィールドはありません"
+
+/* メソッドを呼び出しの形以外で読んだ時の説明文。位置はメンバーの名前 */
+#define MESSAGE_METHOD_VALUE "メソッドは呼び出しの形で使います"
+
+/* 型にないメソッドを呼んだ時の説明文。位置はメンバーの名前 */
+#define MESSAGE_NO_METHOD "型にそのメソッドはありません"
+
+/* 同じ struct に同名の field とメソッドを作った時の説明文。位置はメソッドの名前 */
+#define MESSAGE_FIELD_METHOD_DUPLICATE "同じ型に同じ名前の field とメソッドは作れません"
+
 /*
 {
   "責務": { "span_text_equals": "ソース内の範囲が、指定の文字列と同じbyte列かを調べる" },
@@ -854,17 +869,52 @@ static FcTypeKind param_type(const Checker *checker, const FcAstNode *param)
 
 /*
 {
+  "責務": { "record_struct_type": "注釈の型名が struct・enum の宣言を指す時、その名前の範囲を値の型の名前として記録する" },
+  "処理": [
+    "注釈がなければ何もしない",
+    "組み込みの型名なら、型の名前として記録しない",
+    "今の表で名前を探し、型（struct・enum）の宣言なら、注釈の範囲と has_struct_type を記録する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "annotation": "注釈の TYPE_REF。NULLなら何もしない",
+    "symbol": "記録先の宣言。NULLなら何もしない"
+  },
+  "副作用": { "symbol": "型の名前を持つ時、has_struct_type と struct_type を書き換える" },
+  "補足": ["名前の探索は、宣言の登録の後に行う。見つからない名前や型でない名前は記録しない"]
+}
+*/
+static void record_struct_type(const Checker *checker, const FcAstNode *annotation, FcSymbol *symbol)
+{
+    const FcSymbol *found;
+
+    if (annotation == NULL || symbol == NULL) {
+        return;
+    }
+    if (fc_type_from_name(checker->source, annotation->span) != FC_TYPE_NONE) {
+        return;
+    }
+    found = fc_scope_lookup(checker->table, checker->source, annotation->span);
+    if (found != NULL && found->kind == FC_SYMBOL_TYPE) {
+        symbol->has_struct_type = 1;
+        symbol->struct_type = annotation->span;
+    }
+}
+
+/*
+{
   "責務": { "declare_param": "引数の名前を登録し、注釈の型を宣言の型として記録する" },
   "処理": [
     "IDENTを PARAM として登録する。重複なら位置付きで報告する",
-    "登録した宣言の type に、引数の注釈の型（組み込みでなければ FC_TYPE_NONE）を書く"
+    "登録した宣言の type に、引数の注釈の型（組み込みでなければ FC_TYPE_NONE）を書く",
+    "注釈の型名が struct・enum の宣言を指すなら、record_struct_type で型の名前を記録する"
   ],
   "引数": {
     "checker": "検査の状態",
     "param": "PARAMノード。子は IDENT と TYPE_REF の順"
   },
   "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。重複・メモリ不足はその状態" }],
-  "副作用": { "table": "名前が1件増える", "diagnostic": "重複時に位置と説明を書く" }
+  "副作用": { "table": "名前が1件増える。型の名前を持つ時は has_struct_type と struct_type を書く", "diagnostic": "重複時に位置と説明を書く" }
 }
 */
 static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
@@ -879,6 +929,9 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
     symbol = find_symbol(checker->table, checker->source, param->children[0]->span);
     if (symbol != NULL) {
         symbol->type = param_type(checker, param);
+        if (param->child_count == 2 && param->children[1]->kind == FC_AST_TYPE_REF) {
+            record_struct_type(checker, param->children[1], symbol);
+        }
     }
     return FC_SCOPE_OK;
 }
@@ -1136,7 +1189,8 @@ static FcScopeStatus check_decl_init(Checker *checker, const FcAstNode *node)
   "処理": [
     "宣言の型を、名前を登録する前に決める（右辺が自分の名前を見ないように）",
     "IDENTを kind で登録する。重複なら位置付きで報告する",
-    "登録した宣言に is_const と type を書く"
+    "登録した宣言に is_const と type を書く",
+    "注釈の型名が struct・enum の宣言を指すなら、record_struct_type で型の名前を記録する（GLOBAL は後で check_top_level でも記録する）"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -1144,7 +1198,7 @@ static FcScopeStatus check_decl_init(Checker *checker, const FcAstNode *node)
     "kind": "登録する名前の種類（LOCAL または GLOBAL）"
   },
   "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複・メモリ不足はその状態" }],
-  "副作用": { "table": "名前が1件増える", "diagnostic": "重複時に位置と説明を書く" }
+  "副作用": { "table": "名前が1件増える。型の名前を持つ時は has_struct_type と struct_type を書く", "diagnostic": "重複時に位置と説明を書く" }
 }
 */
 static FcScopeStatus declare_var(Checker *checker, const FcAstNode *node, FcSymbolKind kind)
@@ -1161,6 +1215,7 @@ static FcScopeStatus declare_var(Checker *checker, const FcAstNode *node, FcSymb
     if (symbol != NULL) {
         symbol->is_const = is_const_decl(checker->source, node);
         symbol->type = type;
+        record_struct_type(checker, decl_annotation(node), symbol);
     }
     return FC_SCOPE_OK;
 }
@@ -1256,6 +1311,34 @@ static FcScopeStatus declare_method(Checker *checker, const FcAstNode *node)
 
 /*
 {
+  "責務": { "find_method": "受け手の型名とメソッド名の組に一致する登録済みメソッドを探す" },
+  "処理": [
+    "登録済みのメソッドを先頭から走査する",
+    "受け手の型名とメソッド名の両方が一致する最初のものの添字を返す"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "receiver": "受け手の型名の範囲",
+    "name": "メソッド名の範囲"
+  },
+  "戻り値": [{ "size_t": "見つかった添字。見つからなければ method_count" }]
+}
+*/
+static size_t find_method(const Checker *checker, FcSpan receiver, FcSpan name)
+{
+    size_t i;
+
+    for (i = 0; i < checker->method_count; i++) {
+        if (span_same_text(checker->source, checker->methods[i].receiver, receiver)
+            && span_same_text(checker->source, checker->methods[i].name, name)) {
+            return i;
+        }
+    }
+    return checker->method_count;
+}
+
+/*
+{
   "責務": { "use_name": "使われているIDENTが、見えている宣言に解決できるかを調べ、解決先を記録する" },
   "処理": [
     "`this` は、メソッドの本体の中なら受け手の型の範囲に解決する。外なら位置付きで拒否する",
@@ -1299,12 +1382,133 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
     return status;
 }
 
+static size_t find_struct_index(const Checker *checker, FcSpan name);
+static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node);
+
+/*
+{
+  "責務": { "check_member": "`.` の右側のメンバーを、左の式の型が分かる時に解決する。呼び出しならメソッド、値としてならstructのfieldを探す" },
+  "処理": [
+    "左の式がIDENTでなければ、型が分からないので何もしない",
+    "左がthisなら、受け手の型名を型とする。メソッドの外なら何もしない",
+    "左が型の名前（TYPE）なら、その名前を型とし、静的な形として扱う",
+    "左が struct・enum の注釈を持つ値なら、その注釈の名前を型とする",
+    "それ以外は型が分からないので何もしない",
+    "呼び出しなら、型のメソッドを探す。見つかれば解決先として記録し、なければ拒否する",
+    "静的な形で値として読むなら、何もしない（静的な field は後続の作業）",
+    "値として読むなら、型が struct の時だけ field を探す。見つかれば記録し、なければ拒否する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "member": "MEMBERノード。子は左の式とメンバー名（IDENT）の順。左の式は解決済みであること",
+    "is_call": "呼び出す式の位置なら1、値として読む位置なら0"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。メンバーが型にない時は FC_SCOPE_UNDEFINED、メモリ不足は FC_SCOPE_OUT_OF_MEMORY" }],
+  "副作用": { "diagnostic": "拒否する時にメンバー名の位置と説明を書く", "references": "解決できた時に1件追記する" }
+}
+*/
+static FcScopeStatus check_member(Checker *checker, const FcAstNode *member, int is_call)
+{
+    const FcAstNode *left = member->children[0];
+    const FcAstNode *name = member->children[1];
+    const FcAstNode *item;
+    FcSpan type_name;
+    FcSymbol *symbol;
+    int is_static = 0;
+    size_t index;
+    size_t i;
+
+    if (left->kind != FC_AST_IDENT) {
+        return FC_SCOPE_OK;
+    }
+    if (span_text_equals(checker->source, left->span, "this")) {
+        if (!checker->in_method) {
+            return FC_SCOPE_OK;
+        }
+        type_name = checker->receiver;
+    } else {
+        symbol = find_symbol(checker->table, checker->source, left->span);
+        if (symbol == NULL) {
+            return FC_SCOPE_OK;
+        }
+        if (symbol->kind == FC_SYMBOL_TYPE) {
+            type_name = left->span;
+            is_static = 1;
+        } else if (symbol->has_struct_type) {
+            type_name = symbol->struct_type;
+        } else {
+            return FC_SCOPE_OK;
+        }
+    }
+
+    if (is_call) {
+        index = find_method(checker, type_name, name->span);
+        if (index == checker->method_count) {
+            set_diagnostic(checker, name->span, MESSAGE_NO_METHOD);
+            return FC_SCOPE_UNDEFINED;
+        }
+        return add_reference(checker, name->span, checker->methods[index].name, FC_SYMBOL_METHOD);
+    }
+    if (is_static) {
+        return FC_SCOPE_OK;
+    }
+    index = find_struct_index(checker, type_name);
+    if (index == checker->program->child_count) {
+        return FC_SCOPE_OK;
+    }
+    /* 子の0番目は struct の名前なので、1番目から field を探す */
+    item = checker->program->children[index];
+    for (i = 1; i < item->child_count; i++) {
+        const FcAstNode *field = item->children[i];
+
+        if (field->kind == FC_AST_FIELD && span_same_text(checker->source, field->children[0]->span, name->span)) {
+            return add_reference(checker, name->span, field->children[0]->span, FC_SYMBOL_FIELD);
+        }
+    }
+    /* 同じ名前のメソッドがあれば、値としての読み方が誤りなので、その説明にする */
+    if (find_method(checker, type_name, name->span) != checker->method_count) {
+        set_diagnostic(checker, name->span, MESSAGE_METHOD_VALUE);
+        return FC_SCOPE_UNDEFINED;
+    }
+    set_diagnostic(checker, name->span, MESSAGE_NO_FIELD);
+    return FC_SCOPE_UNDEFINED;
+}
+
+/*
+{
+  "責務": { "resolve_callee": "呼び出す式を解決する。`.` の形なら、左の式を解決してから、メンバーを呼び出しとして解決する" },
+  "処理": [
+    "`.` の形でなければ、式として解決する",
+    "`.` の形なら、左の式を解決し、check_member で呼び出しとして解決する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "callee": "呼び出す式のノード"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。失敗はその状態" }]
+}
+*/
+static FcScopeStatus resolve_callee(Checker *checker, const FcAstNode *callee)
+{
+    FcScopeStatus status;
+
+    if (callee->kind != FC_AST_MEMBER) {
+        return resolve_expr(checker, callee);
+    }
+    status = resolve_expr(checker, callee->children[0]);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    return check_member(checker, callee, 1);
+}
+
 /*
 {
   "責務": { "resolve_expr": "式の中で使われている名前を検査する。二項演算は子の検査の後に両辺の型を照合する" },
   "処理": [
     "IDENTは使用として検査する",
-    "MEMBERは左の式だけを検査する（右のメンバー名は検査しない）",
+    "MEMBERは左の式を検査し、check_member で左の型が分かる時だけメンバーを解決する",
+    "CALLは呼び出す式を resolve_callee で解決し、引数を順に検査してから check_call で照合する",
     "QUALIFIED・MODULE_PATHは検査しない（別のpackageの名前は後段）",
     "BINARYは子の式を検査した後、check_binary_operands で両辺の型を照合する",
     "それ以外は子の式を順に検査する"
@@ -1328,12 +1532,20 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
     case FC_AST_IDENT:
         return use_name(checker, node);
     case FC_AST_MEMBER:
-        return resolve_expr(checker, node->children[0]);
+        status = resolve_expr(checker, node->children[0]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        return check_member(checker, node, 0);
     case FC_AST_QUALIFIED:
     case FC_AST_MODULE_PATH:
         return FC_SCOPE_OK;
     case FC_AST_CALL:
-        for (i = 0; i < node->child_count; i++) {
+        status = resolve_callee(checker, node->children[0]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        for (i = 1; i < node->child_count; i++) {
             status = resolve_expr(checker, node->children[i]);
             if (status != FC_SCOPE_OK) {
                 return status;
@@ -1429,6 +1641,7 @@ static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
 {
   "責務": { "resolve_assign": "代入の代入先と値を検査する。const への代入と型の合わない代入を拒否する" },
   "処理": [
+    "メソッドの中で代入先が this なら、読み取り専用として代入先の位置で拒否する",
     "代入先の名前を使用として検査し、参照を記録する",
     "代入先が const なら、代入先の位置で拒否する",
     "値の式の名前を検査する",
@@ -1447,8 +1660,14 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
     const FcAstNode *target = node->children[0];
     const FcAstNode *value = node->children[1];
     FcSymbol *symbol;
-    FcScopeStatus status = use_name(checker, target);
+    FcScopeStatus status;
 
+    /* メソッドの this は読み取り専用なので、代入先として拒否する（メソッドの外は use_name が拒否する） */
+    if (checker->in_method && span_text_equals(checker->source, target->span, "this")) {
+        set_diagnostic(checker, target->span, MESSAGE_THIS_READONLY);
+        return FC_SCOPE_READ_ONLY;
+    }
+    status = use_name(checker, target);
     if (status != FC_SCOPE_OK) {
         return status;
     }
@@ -2073,12 +2292,52 @@ static FcScopeStatus check_enum_value(Checker *checker, const FcAstNode *node, s
 
 /*
 {
+  "責務": { "check_method_clash": "メソッドの受け手の struct に、同じ名前の field がないかを調べる" },
+  "処理": [
+    "受け手の型名から struct の宣言を探す。struct でなければ何もしない",
+    "struct の field の名前と、メソッド名を比べる",
+    "同じ名前の field があれば、メソッド名の位置で拒否する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "METHODノード。子は受け手の型・名前・引数・戻り値・本体の順"
+  },
+  "戻り値": [{ "FcScopeStatus": "同名がなければ FC_SCOPE_OK。同名なら FC_SCOPE_DUPLICATE" }],
+  "副作用": { "diagnostic": "同名の時にメソッド名の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_method_clash(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *item;
+    size_t index = find_struct_index(checker, node->children[0]->span);
+    size_t i;
+
+    if (index == checker->program->child_count) {
+        return FC_SCOPE_OK;
+    }
+    item = checker->program->children[index];
+    for (i = 1; i < item->child_count; i++) {
+        const FcAstNode *field = item->children[i];
+
+        if (field->kind == FC_AST_FIELD
+            && span_same_text(checker->source, field->children[0]->span, node->children[1]->span)) {
+            set_diagnostic(checker, node->children[1]->span, MESSAGE_FIELD_METHOD_DUPLICATE);
+            return FC_SCOPE_DUPLICATE;
+        }
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "check_top_level": "トップレベルの宣言の中身を検査する" },
   "処理": [
     "FUNCTIONは、main の形を検査してから本体を検査する",
+    "METHODは、同じ型に同名の field がないかを調べてから本体を検査する",
     "FUNCTION・METHODは本体を検査する",
     "STRUCTはfieldの型・同名・既定値を、ENUMは値の式の名前・定数性・範囲を検査する",
-    "VAR_DECLは初期化式を検査し、注釈と初期化式の型を照合する（名前は登録済み）"
+    "VAR_DECLは初期化式を検査し、注釈と初期化式の型を照合する（名前は登録済み）",
+    "トップレベルの VAR_DECL は、すべての型が登録された後で struct の型名を記録する（宣言より後ろの struct も見えるように）"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -2090,6 +2349,7 @@ static FcScopeStatus check_enum_value(Checker *checker, const FcAstNode *node, s
 static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
 {
     FcScopeStatus status;
+    FcSymbol *symbol;
     size_t i;
 
     switch (node->kind) {
@@ -2100,6 +2360,10 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
         }
         return check_function(checker, node, 0);
     case FC_AST_METHOD:
+        status = check_method_clash(checker, node);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
         return check_function(checker, node, 1);
     case FC_AST_STRUCT:
         for (i = 0; i < node->child_count; i++) {
@@ -2135,7 +2399,16 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
         if (status != FC_SCOPE_OK) {
             return status;
         }
-        return check_decl_init(checker, node);
+        status = check_decl_init(checker, node);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        /* 先に登録した global も、全型の登録後なので struct の型名を記録できる */
+        symbol = find_symbol(checker->table, checker->source, node->children[0]->span);
+        if (symbol != NULL) {
+            record_struct_type(checker, decl_annotation(node), symbol);
+        }
+        return FC_SCOPE_OK;
     default:
         return FC_SCOPE_OK;
     }
@@ -2233,6 +2506,7 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     table->symbols[table->symbol_count].is_const = 0;
     table->symbols[table->symbol_count].type = FC_TYPE_NONE;
     table->symbols[table->symbol_count].signature = NULL;
+    table->symbols[table->symbol_count].has_struct_type = 0;
     table->symbol_count += 1;
     return FC_SCOPE_OK;
 }
