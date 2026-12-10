@@ -492,8 +492,62 @@ static int test_switch_cases(void)
     return 0;
 }
 
+/* struct の field の型・同名・既定値と、直接・間接の再帰 layout を検査することを確認する */
+static int test_struct_fields(void)
+{
+    /* 正しい field：組み込み・enum・後ろで宣言された struct・入れ子の by-value・定数や未確定の既定値 */
+    CHECK(expect_ok("struct P { x: int = 1; y: byte = 2; z: bool = true; }") == 0);
+    CHECK(expect_ok("enum E { A = 0 } struct S { e: E; }") == 0);
+    CHECK(expect_ok("struct A { b: B; } struct B { x: int; }") == 0);
+    CHECK(expect_ok("struct C { x: int; } struct B { c: C; } struct A { b: B; c: C; }") == 0);
+    CHECK(expect_ok("struct S { x: int = 1 + 2; }") == 0);
+    CHECK(expect_ok("struct S { f: int = g(); } fn g(void) -> int { return 1; }") == 0);
+    /* 必須の field（既定値なし）は宣言として通る */
+    CHECK(expect_ok("struct S { id: int; name: int; }") == 0);
+    /* field の型：void・未定義の型名・型でない名前 */
+    CHECK(expect_error("struct S { x: void; }", FC_SCOPE_TYPE_MISMATCH, "void は field の型に使えません", 1, 15) == 0);
+    CHECK(expect_error("struct S { x: Foo; }", FC_SCOPE_UNDEFINED, "未定義の名前です", 1, 15) == 0);
+    CHECK(expect_error("const K = 1; struct S { x: K; }", FC_SCOPE_TYPE_MISMATCH, "型の名前ではありません", 1, 28) == 0);
+    /* 同じ struct の同名の field */
+    CHECK(expect_error("struct S { x: int; x: byte; }", FC_SCOPE_DUPLICATE,
+        "同じ struct に同じ名前の field を2回宣言できません", 1, 20) == 0);
+    /* 明示の既定値は field の型と照合し、範囲を検査する */
+    CHECK(expect_error("struct S { x: int = true; }", FC_SCOPE_TYPE_MISMATCH, "宣言の型と初期化式の型が一致しません", 1, 21) == 0);
+    CHECK(expect_error("struct S { x: byte = 256; }", FC_SCOPE_OUT_OF_RANGE, "リテラルが型の範囲外です", 1, 22) == 0);
+    CHECK(expect_error("struct P { x: int; } struct S { p: P = 1; }", FC_SCOPE_TYPE_MISMATCH,
+        "宣言の型と初期化式の型が一致しません", 1, 40) == 0);
+    /* 直接・間接の再帰 layout は拒否する。循環を閉じる field の型名の位置を指す */
+    CHECK(expect_error("struct A { a: A; }", FC_SCOPE_RECURSIVE_LAYOUT,
+        "struct は自分自身を値として含めません（直接・間接の再帰 layout）", 1, 15) == 0);
+    CHECK(expect_error("struct A { b: B; } struct B { a: A; }", FC_SCOPE_RECURSIVE_LAYOUT,
+        "struct は自分自身を値として含めません（直接・間接の再帰 layout）", 1, 34) == 0);
+    CHECK(expect_error("struct A { b: B; } struct B { c: C; } struct C { b: B; }", FC_SCOPE_RECURSIVE_LAYOUT,
+        "struct は自分自身を値として含めません（直接・間接の再帰 layout）", 1, 53) == 0);
+    /* 既定値が型名や関数名そのものなら、値ではないので拒否する */
+    CHECK(expect_error("struct S { x: int = S; }", FC_SCOPE_TYPE_MISMATCH, "宣言の型と初期化式の型が一致しません", 1, 21) == 0);
+    CHECK(expect_error("fn g(void) -> int { return 1; } struct S { x: int = g; }", FC_SCOPE_TYPE_MISMATCH,
+        "宣言の型と初期化式の型が一致しません", 1, 53) == 0);
+    /* 型名の使用は、解決先の宣言と組で参照の一覧に記録する */
+    {
+        FcReferenceList references = {NULL, 0, 0};
+        FcDiagnostic diagnostic;
+        FcScopeStatus status;
+
+        CHECK(check_text("struct A { b: B; } struct B { x: int; }", &references, &diagnostic, &status) == 0);
+        CHECK(status == FC_SCOPE_OK);
+        CHECK(references.count == 1);
+        CHECK(references.items[0].use.start.column == 15);
+        CHECK(references.items[0].kind == FC_SYMBOL_TYPE);
+        fc_reference_list_free(&references);
+    }
+    return 0;
+}
+
 int main(void)
 {
+    if (test_struct_fields() != 0) {
+        return 1;
+    }
     if (test_scope_accepts() != 0) {
         return 1;
     }

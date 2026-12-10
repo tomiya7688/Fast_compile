@@ -34,6 +34,7 @@ typedef struct {
   "フィールド": {
     "source": "名前の文字列を持つソース",
     "table": "使用中のスコープ表",
+    "program": "検査中のPROGRAMのルート。再帰 layout の検査で STRUCT を探すために使う。借用であり所有しない",
     "diagnostic": "エラー時の書込み先。NULLなら書かない",
     "references": "解決した参照の書込み先。NULLなら記録しない",
     "methods": "登録済みメソッドの配列。所有する",
@@ -49,6 +50,7 @@ typedef struct {
 typedef struct {
     const FcSource *source;
     FcScopeTable *table;
+    const FcAstNode *program;
     FcDiagnostic *diagnostic;
     FcReferenceList *references;
     MethodEntry *methods;
@@ -188,6 +190,27 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 #define MESSAGE_CASE_NOT_CONSTANT "case値は定数の整数式でなければなりません"
 #define MESSAGE_CASE_DUPLICATE "case の値が重複しています"
 #define MESSAGE_DEFAULT_DUPLICATE "default は switch の中に1つだけ置けます"
+
+/* struct の field に void を使った時の説明文 */
+#define MESSAGE_FIELD_VOID "void は field の型に使えません"
+
+/* struct の field の型名が型（struct・enum）でない時の説明文 */
+#define MESSAGE_FIELD_NOT_TYPE "型の名前ではありません"
+
+/* 同じ struct に同じ名前の field を2回宣言した時の説明文 */
+#define MESSAGE_FIELD_DUPLICATE "同じ struct に同じ名前の field を2回宣言できません"
+
+/* struct が自分自身を値として直接または間接に含む時の説明文 */
+#define MESSAGE_RECURSIVE_LAYOUT "struct は自分自身を値として含めません（直接・間接の再帰 layout）"
+
+/* 再帰 layout の検査で、STRUCT がまだ調べられていない状態 */
+#define LAYOUT_UNVISITED 0
+
+/* 再帰 layout の検査で、STRUCT を調べている途中の状態。ここへ戻れば循環 */
+#define LAYOUT_VISITING 1
+
+/* 再帰 layout の検査で、STRUCT を調べ終えた状態 */
+#define LAYOUT_DONE 2
 
 /*
 {
@@ -1728,11 +1751,297 @@ static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
 
 /*
 {
+  "責務": { "check_field_type": "struct の field の型名を検査する。組み込みの型、または宣言済みの struct・enum だけを通す" },
+  "処理": [
+    "組み込みの型なら void 以外を通す（void は拒否する）",
+    "組み込みでない名前は、トップレベルの名前の表から探す（宣言の順は問わない）",
+    "見つからなければ未定義、型（struct・enum）でなければ型の名前ではないとして拒否する",
+    "見つかった型の使用は、解決先の宣言と組で参照の一覧に記録する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "type": "field の型名（TYPE_REF）"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。void と型でない名前は FC_SCOPE_TYPE_MISMATCH、未定義は FC_SCOPE_UNDEFINED" }],
+  "副作用": { "diagnostic": "拒否する時に型名の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_field_type(Checker *checker, const FcAstNode *type)
+{
+    FcTypeKind kind = fc_type_from_name(checker->source, type->span);
+    FcSymbol *symbol;
+
+    if (kind == FC_TYPE_VOID) {
+        set_diagnostic(checker, type->span, MESSAGE_FIELD_VOID);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    if (kind != FC_TYPE_NONE) {
+        return FC_SCOPE_OK;
+    }
+    /* 組み込みでない型名は、宣言の順に関係なく登録済みの名前から探す */
+    symbol = find_symbol(checker->table, checker->source, type->span);
+    if (symbol == NULL) {
+        set_diagnostic(checker, type->span, MESSAGE_UNDEFINED);
+        return FC_SCOPE_UNDEFINED;
+    }
+    if (symbol->kind != FC_SYMBOL_TYPE) {
+        set_diagnostic(checker, type->span, MESSAGE_FIELD_NOT_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    /* 型名の使用は、解決先の宣言と組で参照の一覧に記録する */
+    return add_reference(checker, type->span, symbol->name, symbol->kind);
+}
+
+/*
+{
+  "責務": { "check_field_name": "struct の field の名前が、同じ struct の前の field と重複しないかを検査する" },
+  "処理": [
+    "添字0は struct の名前なので、その後ろの FIELD のうち、この field より前のものと綴りを比べる",
+    "一致すれば重複として、この field の名前の位置に説明を書く"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "STRUCTノード。子は struct の名前（IDENT）と FIELD の列",
+    "index": "検査する FIELD の添字（1以上）"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK、重複は FC_SCOPE_DUPLICATE" }],
+  "副作用": { "diagnostic": "重複の時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_field_name(Checker *checker, const FcAstNode *node, size_t index)
+{
+    const FcAstNode *name = node->children[index]->children[0];
+    size_t j;
+
+    for (j = 1; j < index; j++) {
+        const FcAstNode *earlier = node->children[j];
+
+        if (earlier->kind == FC_AST_FIELD
+            && span_same_text(checker->source, earlier->children[0]->span, name->span)) {
+            set_diagnostic(checker, name->span, MESSAGE_FIELD_DUPLICATE);
+            return FC_SCOPE_DUPLICATE;
+        }
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_field_default": "struct の field の既定値の型と範囲を検査する" },
+  "処理": [
+    "既定値が型名や関数名そのものなら、値ではないので拒否する",
+    "field の型が組み込みなら、既定値の型を is_assignable で照合し、整数リテラルは check_untyped_range で範囲を検査する",
+    "field の型が struct・enum（組み込みでない）なら、既定値の型が組み込みの型と分かる時だけ拒否する。未確定の式は省く"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "field": "FIELDノード。子は名前・型・既定値の式の順で、既定値の名前は解決済みであること"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。型が合わなければ FC_SCOPE_TYPE_MISMATCH、範囲外なら FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "型が合わない時・範囲外の時に既定値の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_field_default(Checker *checker, const FcAstNode *field)
+{
+    const FcAstNode *init = field->children[2];
+    FcTypeKind declared = fc_type_from_name(checker->source, field->children[1]->span);
+    ExprType value = infer_expr(checker, init);
+
+    /* 名前が型や関数を指す時は値ではないので、既定値に使えない */
+    if (init->kind == FC_AST_IDENT) {
+        const FcSymbol *symbol = find_symbol(checker->table, checker->source, init->span);
+
+        if (symbol != NULL && (symbol->kind == FC_SYMBOL_TYPE || symbol->kind == FC_SYMBOL_FUNCTION)) {
+            set_diagnostic(checker, init->span, MESSAGE_DECL_TYPE);
+            return FC_SCOPE_TYPE_MISMATCH;
+        }
+    }
+    if (declared == FC_TYPE_NONE) {
+        /* 組み込みでない型の既定値は、組み込みの型と分かる値なら型が違うので拒否する */
+        if (value.type != FC_TYPE_NONE) {
+            set_diagnostic(checker, init->span, MESSAGE_DECL_TYPE);
+            return FC_SCOPE_TYPE_MISMATCH;
+        }
+        return FC_SCOPE_OK;
+    }
+    if (!is_assignable(declared, value)) {
+        set_diagnostic(checker, init->span, MESSAGE_DECL_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return check_untyped_range(checker, init, declared);
+}
+
+/*
+{
+  "責務": { "check_struct_field": "STRUCTの子の1つを検査する。FIELDなら型・同名・既定値を調べ、名前の子は飛ばす" },
+  "処理": [
+    "FIELD以外（struct の名前）は検査せず成功とする",
+    "型名を check_field_type で検査する",
+    "同名を check_field_name で検査する",
+    "既定値があれば、名前を解決してから check_field_default で検査する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "STRUCTノード",
+    "index": "検査する子の添字"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。失敗はその状態" }],
+  "副作用": { "diagnostic": "失敗の時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_struct_field(Checker *checker, const FcAstNode *node, size_t index)
+{
+    const FcAstNode *field = node->children[index];
+    FcScopeStatus status;
+
+    if (field->kind != FC_AST_FIELD) {
+        return FC_SCOPE_OK;
+    }
+    status = check_field_type(checker, field->children[1]);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    status = check_field_name(checker, node, index);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    /* FIELDは名前・型・省略可能な既定値の順。既定値がなければ必須の field */
+    if (field->child_count == 3) {
+        status = resolve_expr(checker, field->children[2]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        return check_field_default(checker, field);
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "find_struct_index": "型名に対応するSTRUCTを、PROGRAMの子の中から添字で探す" },
+  "処理": ["PROGRAMの子を先頭から見て、STRUCTの名前が型名と綴りが一致する最初のものの添字を返す"],
+  "引数": {
+    "checker": "検査の状態。programを使う",
+    "name": "型名の範囲"
+  },
+  "戻り値": [{ "size_t": "見つかった添字。見つからなければPROGRAMの子の数" }]
+}
+*/
+static size_t find_struct_index(const Checker *checker, FcSpan name)
+{
+    size_t i;
+
+    for (i = 0; i < checker->program->child_count; i++) {
+        const FcAstNode *item = checker->program->children[i];
+
+        if (item->kind == FC_AST_STRUCT && span_same_text(checker->source, item->children[0]->span, name)) {
+            return i;
+        }
+    }
+    return checker->program->child_count;
+}
+
+/*
+{
+  "責務": { "visit_layout": "1つのSTRUCTから、値として埋め込まれるstructを深さ優先で辿り、循環を探す" },
+  "処理": [
+    "STRUCTを訪問中にする",
+    "組み込みでない型名の field について、型名のSTRUCTを探す（enum など見つからないものは辿らない）",
+    "そのSTRUCTが訪問中なら循環として、field の型名の位置に説明を書いて拒否する",
+    "未訪問なら再帰的に辿る。完了していれば何もしない",
+    "すべて辿れたら完了にする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "index": "調べるSTRUCTの添字",
+    "state": "PROGRAMの子の数と同じ長さの状態配列（LAYOUT_*）"
+  },
+  "戻り値": [{ "FcScopeStatus": "循環がなければ FC_SCOPE_OK。循環は FC_SCOPE_RECURSIVE_LAYOUT" }],
+  "副作用": { "state": "調べた STRUCT の状態を書き換える", "diagnostic": "循環の時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus visit_layout(Checker *checker, size_t index, unsigned char *state)
+{
+    const FcAstNode *node = checker->program->children[index];
+    size_t i;
+
+    state[index] = LAYOUT_VISITING;
+    for (i = 1; i < node->child_count; i++) {
+        const FcAstNode *field = node->children[i];
+        const FcAstNode *type;
+        size_t target;
+        FcScopeStatus status;
+
+        if (field->kind != FC_AST_FIELD) {
+            continue;
+        }
+        type = field->children[1];
+        /* 組み込みの型は値の埋め込みを作らない。組み込みでない型名だけを辿る */
+        if (fc_type_from_name(checker->source, type->span) != FC_TYPE_NONE) {
+            continue;
+        }
+        target = find_struct_index(checker, type->span);
+        if (target == checker->program->child_count) {
+            continue;
+        }
+        if (state[target] == LAYOUT_VISITING) {
+            set_diagnostic(checker, type->span, MESSAGE_RECURSIVE_LAYOUT);
+            return FC_SCOPE_RECURSIVE_LAYOUT;
+        }
+        if (state[target] == LAYOUT_UNVISITED) {
+            status = visit_layout(checker, target, state);
+            if (status != FC_SCOPE_OK) {
+                return status;
+            }
+        }
+    }
+    state[index] = LAYOUT_DONE;
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_layouts": "すべてのSTRUCTについて、値の埋め込みに直接・間接の循環がないかを検査する" },
+  "処理": [
+    "PROGRAMの子の数と同じ長さの状態配列を確保する",
+    "未訪問のSTRUCTごとに visit_layout を呼ぶ",
+    "最初の循環で止める"
+  ],
+  "引数": { "checker": "検査の状態。programを使う" },
+  "戻り値": [{ "FcScopeStatus": "循環がなければ FC_SCOPE_OK。配列の確保に失敗すれば FC_SCOPE_OUT_OF_MEMORY。循環は FC_SCOPE_RECURSIVE_LAYOUT" }],
+  "副作用": { "heap": "状態配列を一時的に確保し、終わりに解放する" }
+}
+*/
+static FcScopeStatus check_layouts(Checker *checker)
+{
+    size_t count = checker->program->child_count;
+    unsigned char *state;
+    FcScopeStatus status = FC_SCOPE_OK;
+    size_t i;
+
+    if (count == 0) {
+        return FC_SCOPE_OK;
+    }
+    state = calloc(count, sizeof(*state));
+    if (state == NULL) {
+        return FC_SCOPE_OUT_OF_MEMORY;
+    }
+    for (i = 0; i < count && status == FC_SCOPE_OK; i++) {
+        if (checker->program->children[i]->kind == FC_AST_STRUCT && state[i] == LAYOUT_UNVISITED) {
+            status = visit_layout(checker, i, state);
+        }
+    }
+    free(state);
+    return status;
+}
+
+/*
+{
   "責務": { "check_top_level": "トップレベルの宣言の中身を検査する" },
   "処理": [
     "FUNCTIONは、main の形を検査してから本体を検査する",
     "FUNCTION・METHODは本体を検査する",
-    "STRUCTはfieldの既定値の式を、ENUMは値の式を検査する",
+    "STRUCTはfieldの型・同名・既定値を、ENUMは値の式を検査する",
     "VAR_DECLは初期化式を検査し、注釈と初期化式の型を照合する（名前は登録済み）"
   ],
   "引数": {
@@ -1758,14 +2067,9 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
         return check_function(checker, node, 1);
     case FC_AST_STRUCT:
         for (i = 0; i < node->child_count; i++) {
-            const FcAstNode *field = node->children[i];
-
-            /* FIELDは名前・型・省略可能な既定値の順。IDENT以外の子だけを検査する */
-            if (field->kind == FC_AST_FIELD && field->child_count == 3) {
-                status = resolve_expr(checker, field->children[2]);
-                if (status != FC_SCOPE_OK) {
-                    return status;
-                }
+            status = check_struct_field(checker, node, i);
+            if (status != FC_SCOPE_OK) {
+                return status;
             }
         }
         return FC_SCOPE_OK;
@@ -1926,6 +2230,7 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
         return FC_SCOPE_INVALID_ARGUMENT;
     }
     checker.source = source;
+    checker.program = program;
     checker.diagnostic = diagnostic;
     checker.references = references;
     checker.methods = NULL;
@@ -1947,6 +2252,10 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
     }
     for (i = 0; i < program->child_count && status == FC_SCOPE_OK; i++) {
         status = check_top_level(&checker, program->children[i]);
+    }
+    /* 再帰 layout は、宣言と既定値の検査の後に、すべての struct について調べる */
+    if (status == FC_SCOPE_OK) {
+        status = check_layouts(&checker);
     }
 
     free(checker.methods);
