@@ -1382,7 +1382,22 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
     return status;
 }
 
+/*
+{
+  "責務": { "find_struct_index": "受け手の型名と同じ名前の struct を、PROGRAM の子の添字で返す（前方宣言）" },
+  "引数": { "checker": "検査の状態", "name": "探す型名の範囲" },
+  "戻り値": [{ "size_t": "見つかった添字。見つからなければ PROGRAM の子の数" }]
+}
+*/
 static size_t find_struct_index(const Checker *checker, FcSpan name);
+
+/*
+{
+  "責務": { "resolve_expr": "式を検査する（前方宣言。resolve_callee から呼ぶため先に宣言する）" },
+  "引数": { "checker": "検査の状態", "node": "式のノード" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。失敗はその状態" }]
+}
+*/
 static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node);
 
 /*
