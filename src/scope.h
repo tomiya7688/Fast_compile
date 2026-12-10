@@ -6,10 +6,11 @@
 #include "ast.h"
 #include "parser.h"
 #include "source.h"
+#include "types.h"
 
 /*
 {
-  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名を区別する" }
+  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名・const への再代入・型の不一致を区別する" }
 }
 */
 typedef enum {
@@ -17,7 +18,9 @@ typedef enum {
     FC_SCOPE_INVALID_ARGUMENT,
     FC_SCOPE_OUT_OF_MEMORY,
     FC_SCOPE_DUPLICATE,
-    FC_SCOPE_UNDEFINED
+    FC_SCOPE_UNDEFINED,
+    FC_SCOPE_CONST_REASSIGN,
+    FC_SCOPE_TYPE_MISMATCH
 } FcScopeStatus;
 
 /*
@@ -45,13 +48,17 @@ typedef enum {
   "責務": { "FcSymbol": "1つの宣言された名前を表す。名前の文字列は持たず、宣言したIDENTのspanで元のソースを指す" },
   "フィールド": {
     "name": "宣言したIDENTの範囲。名前の比較はこの範囲のbyte列で行う",
-    "kind": "名前の種類"
+    "kind": "名前の種類",
+    "is_const": "const で宣言された変数なら1。再代入を拒否する。それ以外（var・関数・型・引数）は0",
+    "type": "宣言の型。右辺や注釈から決まらないときは FC_TYPE_NONE（未確定）で、代入の型照合を省く"
   }
 }
 */
 typedef struct {
     FcSpan name;
     FcSymbolKind kind;
+    int is_const;
+    FcTypeKind type;
 } FcSymbol;
 
 /*
@@ -125,7 +132,7 @@ void fc_scope_leave(FcScopeTable *table);
   "処理": [
     "現在のスコープの中に同じ名前があるか調べる（外側のスコープは見ない）",
     "あればFC_SCOPE_DUPLICATEを返し、登録しない",
-    "なければ末尾に追加する"
+    "なければ末尾に追加する（is_constは0、typeはFC_TYPE_NONEにする。const・型の記録は呼び出し側が行う）"
   ],
   "引数": {
     "table": "対象の表",
@@ -198,7 +205,7 @@ void fc_reference_list_free(FcReferenceList *list);
 
 /*
 {
-  "責務": { "fc_scope_check": "AST全体の名前を検査する。重複宣言と未定義名を、位置付きの最初の1件で報告する" },
+  "責務": { "fc_scope_check": "AST全体の名前を検査する。重複宣言・未定義名・const への代入・型の合わない初期化や代入を、位置付きの最初の1件で報告する" },
   "処理": [
     "トップレベルの fn・struct・enum・const・var を先に登録する（前方参照を許すため）",
     "メソッドは「受け手の型名・メソッド名」の組で重複を検査する（同じ型の同名メソッドは拒否）",
@@ -207,6 +214,8 @@ void fc_reference_list_free(FcReferenceList *list);
     "ブロック・for・メソッドで内側のスコープを開く",
     "初期化式は宣言より前の名前で解決する",
     "IDENTの使用は、見えている宣言があるか調べる",
+    "const・varの注釈と初期化式の型が合うかを調べる（型は右辺か注釈で決まる分だけ）",
+    "代入は、代入先が const なら拒否し、代入先の型が決まっていれば値の型と照合する",
     "MEMBERの右側・MODULE_PATH・QUALIFIEDは検査しない（別のpackageの名前は後段で扱う）"
   ],
   "引数": {
@@ -215,9 +224,9 @@ void fc_reference_list_free(FcReferenceList *list);
     "references": "解決した使用箇所を追記する一覧。NULLなら記録しない。呼び出し前に0初期化しておく",
     "diagnostic": "エラー時の書込み先。NULLでも動くが、エラーの理由は分からなくなる"
   },
-  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED（どちらもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED、const への代入はFC_SCOPE_CONST_REASSIGN、型の不一致はFC_SCOPE_TYPE_MISMATCH（いずれもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
   "副作用": {
-    "diagnostic": "重複・未定義の時に、位置と説明を書き込む。メモリ不足では書かない",
+    "diagnostic": "重複・未定義・const への代入・型の不一致の時に、位置と説明を書き込む。メモリ不足では書かない",
     "references": "使用箇所が解決できた時に1件ずつ追記する（失敗した検査の分は残してよい）"
   },
   "補足": ["表はこの関数の中だけで使い、解放する。外から見える表は作らない"]

@@ -101,6 +101,78 @@ static int test_scope_rejects(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "expect_parse_error": "文字列の解析が、指定の説明文で失敗することを確認する（初期化式の欠落など）" },
+  "引数": {
+    "text": "解析する文字列",
+    "message": "期待する説明文"
+  },
+  "戻り値": [{ "int": "期待どおりなら0、違えば1" }]
+}
+*/
+static int expect_parse_error(const char *text, const char *message)
+{
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    FcDiagnostic diagnostic;
+    FcAstNode *program = fc_parse(&source, &diagnostic);
+
+    if (program != NULL) {
+        fc_ast_free(program);
+        fprintf(stderr, "test_scope: \"%s\" should fail to parse\n", text);
+        return 1;
+    }
+    if (strcmp(diagnostic.message, message) != 0) {
+        fprintf(stderr, "test_scope: \"%s\" -> \"%s\" (expected \"%s\")\n", text, diagnostic.message, message);
+        return 1;
+    }
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_const_and_var": "const・varの初期化と再代入の規則（const再代入の拒否、型の固定、宣言時だけの型推論）を確認する" },
+  "戻り値": [{ "int": "すべて期待どおりなら0、違えば1" }]
+}
+*/
+static int test_const_and_var(void)
+{
+    /* const は実行時の値で初期化できる。var は同じ型への再代入を許す */
+    CHECK(expect_ok("fn f(a: int) { const x = a; }") == 0);
+    CHECK(expect_ok("fn g(void) -> int { return 1; } fn f(void) { const x = g(); }") == 0);
+    CHECK(expect_ok("fn f(void) { var x = 1; x = 2; x = -3; x = x + 1; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x: byte = 1; x = 2; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x: float = 1; }") == 0);
+    CHECK(expect_ok("const K = 1; fn f(void) { var x = K; x = 2; }") == 0);
+    CHECK(expect_ok("fn f(void) { var s = 1; var y = s.zzz; y = 2; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x = 1; for (var i = 0; i < 3; i = i + 1) { x = i; } }") == 0);
+
+    /* 初期化式のない宣言は、パーサが '=' の欠落として拒否する */
+    CHECK(expect_parse_error("fn f(void) { var x; }", "変数の初期化に '=' が必要です") == 0);
+    CHECK(expect_parse_error("fn f(void) { const x: int; }", "変数の初期化に '=' が必要です") == 0);
+
+    /* const への再代入は、代入先の名前の位置で拒否する（局所とトップレベル） */
+    CHECK(expect_error("fn f(void) { const x = 1; x = 2; }", FC_SCOPE_CONST_REASSIGN,
+        "const には再代入できません", 1, 27) == 0);
+    CHECK(expect_error("const K = 1; fn f(void) { K = 2; }", FC_SCOPE_CONST_REASSIGN,
+        "const には再代入できません", 1, 27) == 0);
+
+    /* 型は宣言時の右辺で決まり、後の代入で変わらない。合わない代入は代入する式の位置で拒否する */
+    CHECK(expect_error("fn f(void) { var x = 1; var y: byte = 2; x = y; }", FC_SCOPE_TYPE_MISMATCH,
+        "代入する値の型が変数の型と一致しません", 1, 46) == 0);
+    CHECK(expect_error("var g = 1; fn f(void) { var y: byte = 1; g = y; }", FC_SCOPE_TYPE_MISMATCH,
+        "代入する値の型が変数の型と一致しません", 1, 46) == 0);
+
+    /* 注釈の型と右辺の型が合わない宣言は、初期化式の位置で拒否する */
+    CHECK(expect_error("fn f(void) { var x = 1; var y: byte = x; }", FC_SCOPE_TYPE_MISMATCH,
+        "宣言の型と初期化式の型が一致しません", 1, 39) == 0);
+    CHECK(expect_error("fn f(void) { const x = 1; var y: byte = x; }", FC_SCOPE_TYPE_MISMATCH,
+        "宣言の型と初期化式の型が一致しません", 1, 41) == 0);
+    CHECK(expect_error("const K = 1; var g: byte = K;", FC_SCOPE_TYPE_MISMATCH,
+        "宣言の型と初期化式の型が一致しません", 1, 28) == 0);
+    return 0;
+}
+
 /* 同じ型の同名メソッドの重複と、メソッドの外の this の拒否を確認する */
 static int test_method_and_this(void)
 {
@@ -202,6 +274,9 @@ int main(void)
         return 1;
     }
     if (test_scope_table() != 0) {
+        return 1;
+    }
+    if (test_const_and_var() != 0) {
         return 1;
     }
     printf("test_scope: ok\n");

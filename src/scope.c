@@ -1,4 +1,5 @@
 #include "scope.h"
+#include "types.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,6 +152,315 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
         set_diagnostic(checker, ident->span, MESSAGE_DUPLICATE);
     }
     return status;
+}
+
+/* 代入先が const の時の説明文 */
+#define MESSAGE_CONST_REASSIGN "const には再代入できません"
+/* 代入する値の型が変数の型と合わない時の説明文 */
+#define MESSAGE_ASSIGN_TYPE "代入する値の型が変数の型と一致しません"
+/* 注釈の型と初期化式の型が合わない時の説明文 */
+#define MESSAGE_DECL_TYPE "宣言の型と初期化式の型が一致しません"
+
+/*
+{
+  "責務": { "ExprType": "式の型の推論結果を表す。untyped は整数リテラルだけでできた式で、注釈の数値型に合わせて受け入れる" },
+  "フィールド": {
+    "type": "推論した型。決まらなければ FC_TYPE_NONE",
+    "untyped": "整数リテラルだけでできた式なら1。型は既定の int を入れる"
+  }
+}
+*/
+typedef struct {
+    FcTypeKind type;
+    int untyped;
+} ExprType;
+
+/*
+{
+  "責務": { "find_symbol": "名前を内側から外側へ探し、見つかった宣言を書き換え可能な形で返す" },
+  "処理": ["symbolsを末尾から先頭へ走査し、名前のbyte列が一致する最初のものを返す"],
+  "引数": {
+    "table": "対象の表",
+    "source": "名前の文字列を持つソース",
+    "name": "探す名前のIDENTの範囲"
+  },
+  "戻り値": [{ "FcSymbol *": "見つかった宣言。見つからなければNULL。表の内部を指すので、表の変更後は使わない" }]
+}
+*/
+static FcSymbol *find_symbol(FcScopeTable *table, const FcSource *source, FcSpan name)
+{
+    size_t i;
+
+    if (table == NULL || source == NULL) {
+        return NULL;
+    }
+    /* 末尾（最も内側）から探す。内側の宣言が外側を隠す */
+    for (i = table->symbol_count; i-- > 0;) {
+        if (span_same_text(source, table->symbols[i].name, name)) {
+            return &table->symbols[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+{
+  "責務": { "is_const_decl": "VAR_DECLが const で宣言されたかを、先頭の綴りで調べる" },
+  "処理": ["VAR_DECLの範囲は const・var の綴りから始まるので、その先頭5byteを比べる"],
+  "引数": {
+    "source": "ソース",
+    "node": "VAR_DECLノード"
+  },
+  "戻り値": [{ "int": "const なら1、var なら0" }]
+}
+*/
+static int is_const_decl(const FcSource *source, const FcAstNode *node)
+{
+    size_t start = node->span.start.offset;
+
+    return start + 5 <= source->length && memcmp(source->data + start, "const", 5) == 0;
+}
+
+/*
+{
+  "責務": { "is_operator_char": "OPERATORノードが指定の1文字の演算子かを調べる" },
+  "引数": {
+    "source": "ソース",
+    "node": "調べるノード",
+    "symbol": "期待する文字"
+  },
+  "戻り値": [{ "int": "一致すれば1、違えば0" }]
+}
+*/
+static int is_operator_char(const FcSource *source, const FcAstNode *node, char symbol)
+{
+    size_t start = node->span.start.offset;
+
+    return node->kind == FC_AST_OPERATOR && node->span.end.offset == start + 1
+        && source->data[start] == (unsigned char)symbol;
+}
+
+/*
+{
+  "責務": { "is_arithmetic_operator": "OPERATORノードが整数の算術演算子（+ - * / %）かを調べる" },
+  "引数": {
+    "source": "ソース",
+    "node": "調べるノード"
+  },
+  "戻り値": [{ "int": "算術演算子なら1、違えば0" }]
+}
+*/
+static int is_arithmetic_operator(const FcSource *source, const FcAstNode *node)
+{
+    size_t start = node->span.start.offset;
+
+    return node->kind == FC_AST_OPERATOR && node->span.end.offset == start + 1
+        && strchr("+-*/%", source->data[start]) != NULL;
+}
+
+/*
+{
+  "責務": { "infer_expr": "式の型を、式の形と宣言済みの名前の型だけから推論する。決まらなければ未確定にする" },
+  "処理": [
+    "整数リテラルは untyped な int にする",
+    "宣言済みの名前は、その宣言の型を使う（未確定なら未確定）",
+    "単項マイナスは整数の被演算子の型をそのまま使う",
+    "算術の二項演算は、両辺が untyped なら untyped、同じ整数型どうしなら、その型にする",
+    "それ以外（呼び出し・メンバー参照・比較・型の異なる混在）は未確定にする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "式のノード。NULLなら未確定"
+  },
+  "戻り値": [{ "ExprType": "推論した型と untyped の印" }],
+  "補足": ["推論は右辺の形と宣言時点の名前の型だけを使い、後続の使用箇所は見ない"]
+}
+*/
+static ExprType infer_expr(const Checker *checker, const FcAstNode *node)
+{
+    ExprType unknown = {FC_TYPE_NONE, 0};
+    ExprType left;
+    ExprType right;
+    ExprType operand;
+    const FcSymbol *found;
+
+    if (node == NULL) {
+        return unknown;
+    }
+    switch (node->kind) {
+    case FC_AST_INT:
+        unknown.type = fc_literal_default_type(FC_LITERAL_INT);
+        unknown.untyped = 1;
+        return unknown;
+    case FC_AST_IDENT:
+        if (span_text_equals(checker->source, node->span, "this")) {
+            return unknown;
+        }
+        found = fc_scope_lookup(checker->table, checker->source, node->span);
+        if (found != NULL) {
+            unknown.type = found->type;
+        }
+        return unknown;
+    case FC_AST_UNARY:
+        if (node->child_count != 2 || !is_operator_char(checker->source, node->children[0], '-')) {
+            return unknown;
+        }
+        operand = infer_expr(checker, node->children[1]);
+        if (operand.untyped || fc_type_is_integer(operand.type)) {
+            return operand;
+        }
+        return unknown;
+    case FC_AST_BINARY:
+        if (node->child_count != 3 || node->children[1]->kind != FC_AST_OPERATOR
+            || !is_arithmetic_operator(checker->source, node->children[1])) {
+            return unknown;
+        }
+        left = infer_expr(checker, node->children[0]);
+        right = infer_expr(checker, node->children[2]);
+        if (left.untyped && right.untyped) {
+            return left;
+        }
+        if (!left.untyped && !right.untyped && left.type == right.type && fc_type_is_integer(left.type)) {
+            return left;
+        }
+        return unknown;
+    default:
+        return unknown;
+    }
+}
+
+/*
+{
+  "責務": { "is_assignable": "値の型が宣言の型に合うかを調べる。未確定のどちらかは検査しない" },
+  "処理": [
+    "どちらかが未確定なら合うとする",
+    "untyped（整数リテラルだけの式）は、整数型・float・double の宣言に合う",
+    "それ以外は型の識別子が一致するときだけ合う"
+  ],
+  "引数": {
+    "declared": "宣言の型",
+    "value": "値の型の推論結果"
+  },
+  "戻り値": [{ "int": "合えば1、合わなければ0" }]
+}
+*/
+static int is_assignable(FcTypeKind declared, ExprType value)
+{
+    if (declared == FC_TYPE_NONE || value.type == FC_TYPE_NONE) {
+        return 1;
+    }
+    if (value.untyped) {
+        return fc_type_is_integer(declared) || declared == FC_TYPE_FLOAT || declared == FC_TYPE_DOUBLE;
+    }
+    return value.type == declared;
+}
+
+/*
+{
+  "責務": { "decl_annotation": "VAR_DECLの型注釈（TYPE_REF）を返す。注釈が無ければNULL" },
+  "引数": { "node": "VAR_DECLノード。子はIDENT・省略可能なTYPE_REF・式の順" },
+  "戻り値": [{ "const FcAstNode *": "型注釈のTYPE_REF。無ければNULL" }]
+}
+*/
+static const FcAstNode *decl_annotation(const FcAstNode *node)
+{
+    if (node->child_count == 3 && node->children[1]->kind == FC_AST_TYPE_REF) {
+        return node->children[1];
+    }
+    return NULL;
+}
+
+/*
+{
+  "責務": { "decl_type": "宣言の型を決める。注釈があれば注釈の型、なければ右辺の推論の型" },
+  "処理": [
+    "注釈があれば、その綴りを fc_type_from_name で型にする（組み込みでなければ未確定）",
+    "注釈がなければ、初期化式を infer_expr で推論する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "VAR_DECLノード"
+  },
+  "戻り値": [{ "FcTypeKind": "宣言の型。決まらなければ FC_TYPE_NONE" }],
+  "補足": ["右辺の名前は、この宣言より前に登録された宣言だけで解決される"]
+}
+*/
+static FcTypeKind decl_type(const Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *annotation = decl_annotation(node);
+
+    if (annotation != NULL) {
+        return fc_type_from_name(checker->source, annotation->span);
+    }
+    return infer_expr(checker, node->children[node->child_count - 1]).type;
+}
+
+/*
+{
+  "責務": { "check_decl_init": "注釈の型と初期化式の型が合うかを検査する。注釈が無ければ何もしない" },
+  "処理": [
+    "注釈が無ければ成功とする",
+    "注釈の型と初期化式の推論の型を is_assignable で照合する",
+    "合わなければ初期化式の位置に説明文を書く"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "VAR_DECLノード。初期化式の名前は解決済みであること"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK、型が合わなければFC_SCOPE_TYPE_MISMATCH" }],
+  "副作用": { "diagnostic": "型が合わない時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_decl_init(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *annotation = decl_annotation(node);
+    const FcAstNode *init = node->children[node->child_count - 1];
+    FcTypeKind declared;
+
+    if (annotation == NULL) {
+        return FC_SCOPE_OK;
+    }
+    declared = fc_type_from_name(checker->source, annotation->span);
+    if (!is_assignable(declared, infer_expr(checker, init))) {
+        set_diagnostic(checker, init->span, MESSAGE_DECL_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "declare_var": "const・varの宣言の名前を登録し、const の別と宣言の型を記録する" },
+  "処理": [
+    "宣言の型を、名前を登録する前に決める（右辺が自分の名前を見ないように）",
+    "IDENTを kind で登録する。重複なら位置付きで報告する",
+    "登録した宣言に is_const と type を書く"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "VAR_DECLノード",
+    "kind": "登録する名前の種類（LOCAL または GLOBAL）"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複・メモリ不足はその状態" }],
+  "副作用": { "table": "名前が1件増える", "diagnostic": "重複時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus declare_var(Checker *checker, const FcAstNode *node, FcSymbolKind kind)
+{
+    FcTypeKind type = decl_type(checker, node);
+    FcScopeStatus status = declare_name(checker, node->children[0], kind);
+    FcSymbol *symbol;
+
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    /* 登録したばかりの宣言は最も内側にあるので、find_symbol はそれを返す */
+    symbol = find_symbol(checker->table, checker->source, node->children[0]->span);
+    if (symbol != NULL) {
+        symbol->is_const = is_const_decl(checker->source, node);
+        symbol->type = type;
+    }
+    return FC_SCOPE_OK;
 }
 
 /*
@@ -366,13 +676,14 @@ static FcScopeStatus resolve_block_body(Checker *checker, const FcAstNode *block
   "責務": { "resolve_var_decl": "局所の const・var を検査し、初期化式の後に名前を登録する" },
   "処理": [
     "初期化式（最後の子）を、宣言より前の名前で検査する",
-    "IDENTを LOCAL として登録する"
+    "注釈と初期化式の型が合うかを検査する",
+    "IDENTを LOCAL として登録し、const の別と宣言の型を記録する"
   ],
   "引数": {
     "checker": "検査の状態",
     "node": "VAR_DECLノード。子はIDENT・省略可能なTYPE_REF・式の順"
   },
-  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複・未定義などはその状態" }],
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複・未定義・型の不一致などはその状態" }],
   "補足": ["`var x = x;` の右の x は、宣言より前なので未定義になる"]
 }
 */
@@ -383,7 +694,54 @@ static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
     if (status != FC_SCOPE_OK) {
         return status;
     }
-    return declare_name(checker, node->children[0], FC_SYMBOL_LOCAL);
+    status = check_decl_init(checker, node);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    return declare_var(checker, node, FC_SYMBOL_LOCAL);
+}
+
+/*
+{
+  "責務": { "resolve_assign": "代入の代入先と値を検査する。const への代入と型の合わない代入を拒否する" },
+  "処理": [
+    "代入先の名前を使用として検査し、参照を記録する",
+    "代入先が const なら、代入先の位置で拒否する",
+    "値の式の名前を検査する",
+    "代入先の型が決まっていれば、値の推論の型と照合する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "ASSIGNノード。子は代入先のIDENTと値の式"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。未定義・const への代入・型の不一致などはその状態" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *target = node->children[0];
+    const FcAstNode *value = node->children[1];
+    FcSymbol *symbol;
+    FcScopeStatus status = use_name(checker, target);
+
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    symbol = find_symbol(checker->table, checker->source, target->span);
+    if (symbol != NULL && symbol->is_const) {
+        set_diagnostic(checker, target->span, MESSAGE_CONST_REASSIGN);
+        return FC_SCOPE_CONST_REASSIGN;
+    }
+    status = resolve_expr(checker, value);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    if (symbol != NULL && !is_assignable(symbol->type, infer_expr(checker, value))) {
+        set_diagnostic(checker, value->span, MESSAGE_ASSIGN_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
 }
 
 /*
@@ -391,8 +749,8 @@ static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
   "責務": { "resolve_stmt": "文の中で使われている名前を検査し、宣言を登録する" },
   "処理": [
     "BLOCKは内側のスコープを開いて本体を検査する",
-    "VAR_DECLは初期化式の検査の後に登録する",
-    "ASSIGNは代入先の名前を使用として検査し、その後に式を検査する",
+    "VAR_DECLは初期化式と注釈の型の検査の後に登録する",
+    "ASSIGNは代入先の名前を使用として検査し、const への代入と型の照合を行い、その後に式を検査する",
     "IF・WHILE・FOR・SWITCHは、条件・式・内側のブロックを順に検査する",
     "FORは初期化の宣言を、条件・更新・本体から見えるスコープに入れる"
   ],
@@ -426,11 +784,7 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
     case FC_AST_VAR_DECL:
         return resolve_var_decl(checker, node);
     case FC_AST_ASSIGN:
-        status = use_name(checker, node->children[0]);
-        if (status != FC_SCOPE_OK) {
-            return status;
-        }
-        return resolve_expr(checker, node->children[1]);
+        return resolve_assign(checker, node);
     case FC_AST_RETURN:
     case FC_AST_EXPR_STMT:
         if (node->child_count == 0) {
@@ -581,7 +935,7 @@ static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
     case FC_AST_ENUM:
         return declare_name(checker, node->children[0], FC_SYMBOL_TYPE);
     case FC_AST_VAR_DECL:
-        return declare_name(checker, node->children[0], FC_SYMBOL_GLOBAL);
+        return declare_var(checker, node, FC_SYMBOL_GLOBAL);
     case FC_AST_METHOD:
         return declare_method(checker, node);
     default:
@@ -595,7 +949,7 @@ static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
   "処理": [
     "FUNCTION・METHODは本体を検査する",
     "STRUCTはfieldの既定値の式を、ENUMは値の式を検査する",
-    "VAR_DECLは初期化式を検査する（名前は登録済み）"
+    "VAR_DECLは初期化式を検査し、注釈と初期化式の型を照合する（名前は登録済み）"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -640,7 +994,11 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
         }
         return FC_SCOPE_OK;
     case FC_AST_VAR_DECL:
-        return resolve_expr(checker, node->children[node->child_count - 1]);
+        status = resolve_expr(checker, node->children[node->child_count - 1]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+        return check_decl_init(checker, node);
     default:
         return FC_SCOPE_OK;
     }
@@ -735,6 +1093,8 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     }
     table->symbols[table->symbol_count].name = name;
     table->symbols[table->symbol_count].kind = kind;
+    table->symbols[table->symbol_count].is_const = 0;
+    table->symbols[table->symbol_count].type = FC_TYPE_NONE;
     table->symbol_count += 1;
     return FC_SCOPE_OK;
 }
