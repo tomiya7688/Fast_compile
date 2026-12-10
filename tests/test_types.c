@@ -459,8 +459,211 @@ static int test_const_expr_invalid_arguments(void)
     return 0;
 }
 
+/* 解放関数の呼び出し回数と最後に渡されたポインタを数える（解放の契約を検査する） */
+static int free_count;
+static void *last_freed;
+
+/*
+{
+  "責務": { "count_free": "解放関数の代わりに、呼び出し回数と渡されたポインタを記録する" },
+  "引数": { "pointer": "解放されるポインタ" },
+  "副作用": { "free_count": "1増やす", "last_freed": "pointer を記録する" }
+}
+*/
+static void count_free(void *pointer)
+{
+    free_count++;
+    last_freed = pointer;
+}
+
+/*
+{
+  "責務": { "test_string_layout_constants": "string の16byte表現の大きさと所有bitの符号化を検査する" },
+  "処理": [
+    "64bit環境では構造体の大きさが16byteであることを確かめる",
+    "所有bitが bit 63、長さの上限が bit 0 から bit 62 までの最大値であることを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_layout_constants(void)
+{
+#if UINTPTR_MAX == UINT64_MAX
+    CHECK(sizeof(FcStringValue) == 16);
+    CHECK(FC_STRING_LAYOUT_SIZE == 16);
+#endif
+    CHECK(FC_STRING_OWNED_BIT == ((uint64_t)1 << 63));
+    CHECK(FC_STRING_LENGTH_MAX == (((uint64_t)1 << 63) - 1));
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_literal_is_not_freed": "literal は所有bit 0 で作られ、drop しても解放しないことを検査する" },
+  "処理": ["所有bit 0・長さ3の符号化を確かめる", "drop で解放関数が呼ばれないことを確かめる", "drop の後は空の状態になることを確かめる"],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_literal_is_not_freed(void)
+{
+    static const char text[] = "abc";
+    FcStringValue value;
+
+    free_count = 0;
+    CHECK(fc_string_make_literal(text, 3, &value) == FC_STRING_OK);
+    CHECK(value.tagged_length == 3);
+    CHECK(fc_string_is_owned(&value) == 0);
+    CHECK(fc_string_length(&value) == 3);
+    CHECK(fc_string_drop(&value, count_free) == FC_STRING_OK);
+    CHECK(free_count == 0);
+    CHECK(fc_string_length(&value) == 0);
+    CHECK(fc_string_is_owned(&value) == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_owned_is_freed_once": "動的に所有する値は所有bit 1 で作られ、drop で1回だけ解放することを検査する" },
+  "処理": [
+    "所有bit 1 と長さ3の符号化を確かめる",
+    "drop で解放関数へデータのポインタを1回だけ渡すことを確かめる",
+    "空の状態になった後の drop で再び解放しないことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_owned_is_freed_once(void)
+{
+    static char buffer[4] = "xyz";
+    FcStringValue value;
+
+    free_count = 0;
+    last_freed = NULL;
+    CHECK(fc_string_make_owned(buffer, 3, &value) == FC_STRING_OK);
+    CHECK(value.tagged_length == (FC_STRING_OWNED_BIT | 3));
+    CHECK(fc_string_is_owned(&value) == 1);
+    CHECK(fc_string_length(&value) == 3);
+    CHECK(fc_string_drop(&value, count_free) == FC_STRING_OK);
+    CHECK(free_count == 1);
+    CHECK(last_freed == (void *)buffer);
+    CHECK(fc_string_drop(&value, count_free) == FC_STRING_OK);
+    CHECK(free_count == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_length_limit": "長さの上限を超える値を拒否し、上限ちょうどは受け入れることを検査する" },
+  "処理": ["上限ちょうどの literal と owned は作れることを確かめる", "上限を1超えると FC_STRING_TOO_LONG になることを確かめる"],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_length_limit(void)
+{
+    static const char text[] = "a";
+    static char buffer[2] = "a";
+    FcStringValue value;
+
+    CHECK(fc_string_make_literal(text, FC_STRING_LENGTH_MAX, &value) == FC_STRING_OK);
+    CHECK(fc_string_length(&value) == FC_STRING_LENGTH_MAX);
+    CHECK(fc_string_make_literal(text, FC_STRING_LENGTH_MAX + 1, &value) == FC_STRING_TOO_LONG);
+    CHECK(fc_string_make_owned(buffer, FC_STRING_LENGTH_MAX + 1, &value) == FC_STRING_TOO_LONG);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_invalid_arguments": "string の作成・drop の引数不正を拒否することを検査する" },
+  "処理": [
+    "NULL のポインタ、NULL の出力先、NULL の解放関数を拒否する",
+    "動的所有値の作成で data pointer が NULL なら拒否する"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_invalid_arguments(void)
+{
+    static const char text[] = "a";
+    FcStringValue value;
+
+    CHECK(fc_string_make_literal(NULL, 0, &value) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_make_literal(text, 1, NULL) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_make_owned(NULL, 1, &value) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_make_owned(text, 1, NULL) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_make_literal(text, 1, &value) == FC_STRING_OK);
+    CHECK(fc_string_drop(NULL, count_free) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_drop(&value, NULL) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_length(NULL) == 0);
+    CHECK(fc_string_is_owned(NULL) == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_move_no_double_free": "move は所有を移し、移動元の drop で解放せず、移動先の drop で1回だけ解放することを検査する" },
+  "処理": [
+    "所有値を移すと移動先が所有値になり、移動元は空になることを確かめる",
+    "移動元の drop では解放しないことを確かめる",
+    "移動先の drop で1回だけ解放することを確かめる",
+    "移動先が所有値の時、移動を拒否して移動元を変えないことを確かめる",
+    "同じ値への移動を拒否することを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_move_no_double_free(void)
+{
+    static char storage[] = "ab";
+    static char other_storage[] = "c";
+    FcStringValue source;
+    FcStringValue destination;
+    FcStringValue other;
+
+    free_count = 0;
+    CHECK(fc_string_make_owned(storage, 2, &source) == FC_STRING_OK);
+    CHECK(fc_string_move(&source, &destination) == FC_STRING_OK);
+    CHECK(fc_string_is_owned(&destination) == 1);
+    CHECK(fc_string_length(&destination) == 2);
+    CHECK(fc_string_length(&source) == 0);
+    CHECK(fc_string_is_owned(&source) == 0);
+    CHECK(fc_string_drop(&source, count_free) == FC_STRING_OK);
+    CHECK(free_count == 0);
+    CHECK(fc_string_drop(&destination, count_free) == FC_STRING_OK);
+    CHECK(free_count == 1);
+
+    CHECK(fc_string_make_owned(storage, 2, &source) == FC_STRING_OK);
+    CHECK(fc_string_make_owned(other_storage, 1, &other) == FC_STRING_OK);
+    CHECK(fc_string_move(&source, &other) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_is_owned(&source) == 1);
+    CHECK(fc_string_length(&source) == 2);
+    CHECK(fc_string_move(&source, &source) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_move(NULL, &destination) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_drop(&source, count_free) == FC_STRING_OK);
+    CHECK(fc_string_drop(&other, count_free) == FC_STRING_OK);
+    CHECK(free_count == 3);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_string_layout_constants() != 0) {
+        return 1;
+    }
+    if (test_string_literal_is_not_freed() != 0) {
+        return 1;
+    }
+    if (test_string_owned_is_freed_once() != 0) {
+        return 1;
+    }
+    if (test_string_length_limit() != 0) {
+        return 1;
+    }
+    if (test_string_invalid_arguments() != 0) {
+        return 1;
+    }
+    if (test_string_move_no_double_free() != 0) {
+        return 1;
+    }
     if (test_type_names() != 0) {
         return 1;
     }

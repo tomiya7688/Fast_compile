@@ -640,3 +640,197 @@ FcTypeStatus fc_eval_const_int(const FcSource *source, const FcAstNode *expr, Fc
     }
     return FC_TYPE_OK;
 }
+
+#if UINTPTR_MAX == UINT64_MAX
+/* 64bit環境では string の表現が16byteであることを、コンパイル時に検査する */
+_Static_assert(sizeof(FcStringValue) == FC_STRING_LAYOUT_SIZE, "string の表現は64bit環境で16byteです");
+#endif
+
+/*
+{
+  "責務": { "string_value_set": "string の値を、data と所有bit付きの長さで書き込む" },
+  "処理": ["data をそのまま書き、長さと所有bitを tagged_length にまとめる"],
+  "引数": {
+    "value": "書き込み先（NULL でないこと）",
+    "data": "データのポインタ（NULL でないこと）",
+    "length": "byte 長（上限以下であること）",
+    "owned": "所有bitの値（0 か 1）"
+  },
+  "副作用": { "value": "data と tagged_length を書く" }
+}
+*/
+static void string_value_set(FcStringValue *value, const void *data, uint64_t length, int owned)
+{
+    value->data = data;
+    value->tagged_length = length;
+    /* 所有bitは最上位bitに立てる。長さは上限以下なので、この操作で他のbitは壊れない */
+    if (owned) {
+        value->tagged_length |= FC_STRING_OWNED_BIT;
+    }
+}
+
+/*
+{
+  "責務": { "string_value_clear": "string の値を空の状態（data NULL、長さ0、所有bit 0）に戻す" },
+  "引数": { "value": "戻す値（NULL でないこと）" },
+  "副作用": { "value": "空の状態に書き換える" }
+}
+*/
+static void string_value_clear(FcStringValue *value)
+{
+    value->data = NULL;
+    value->tagged_length = 0;
+}
+
+/*
+{
+  "責務": { "fc_string_make_literal": "static data を指す literal の string を作る（所有bit 0）" },
+  "処理": [
+    "引数を検査し、data が NULL なら拒否する",
+    "長さが FC_STRING_LENGTH_MAX を超えれば拒否する",
+    "所有bit 0 の tagged_length に長さを入れる"
+  ],
+  "引数": {
+    "data": "static data へのポインタ（解放されない）",
+    "length": "byte 長",
+    "value": "作成した値の書き込み先"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数不正は FC_STRING_INVALID_ARGUMENT、長さの超過は FC_STRING_TOO_LONG" }],
+  "副作用": { "value": "成功時に data と tagged_length を書く。失敗時は書かない" }
+}
+*/
+FcStringStatus fc_string_make_literal(const void *data, uint64_t length, FcStringValue *value)
+{
+    if (data == NULL || value == NULL) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    if (length > FC_STRING_LENGTH_MAX) {
+        return FC_STRING_TOO_LONG;
+    }
+    string_value_set(value, data, length, 0);
+    return FC_STRING_OK;
+}
+
+/*
+{
+  "責務": { "fc_string_make_owned": "動的に確保したデータを所有する string を作る（所有bit 1）" },
+  "処理": [
+    "引数を検査し、data が NULL なら拒否する",
+    "長さが FC_STRING_LENGTH_MAX を超えれば拒否する",
+    "所有bit 1 の tagged_length に長さを入れる"
+  ],
+  "引数": {
+    "data": "fc_alloc で確保したデータ（drop で解放の対象になる）",
+    "length": "byte 長",
+    "value": "作成した値の書き込み先"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数不正は FC_STRING_INVALID_ARGUMENT、長さの超過は FC_STRING_TOO_LONG" }],
+  "副作用": { "value": "成功時に data と tagged_length を書く。失敗時は書かない" }
+}
+*/
+FcStringStatus fc_string_make_owned(const void *data, uint64_t length, FcStringValue *value)
+{
+    if (data == NULL || value == NULL) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    if (length > FC_STRING_LENGTH_MAX) {
+        return FC_STRING_TOO_LONG;
+    }
+    string_value_set(value, data, length, 1);
+    return FC_STRING_OK;
+}
+
+/*
+{
+  "責務": { "fc_string_length": "string の byte 長を返す（所有bitを除く）" },
+  "引数": { "value": "調べる値。NULL なら0を返す" },
+  "戻り値": [{ "uint64_t": "bit 0 から bit 62 までの長さ" }]
+}
+*/
+uint64_t fc_string_length(const FcStringValue *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    /* 所有bitを落として長さだけを取り出す */
+    return value->tagged_length & FC_STRING_LENGTH_MAX;
+}
+
+/*
+{
+  "責務": { "fc_string_is_owned": "string が動的に所有する値かを返す" },
+  "引数": { "value": "調べる値。NULL なら0を返す" },
+  "戻り値": [{ "int": "所有bitが1なら1、それ以外は0" }]
+}
+*/
+int fc_string_is_owned(const FcStringValue *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    return (value->tagged_length & FC_STRING_OWNED_BIT) != 0;
+}
+
+/*
+{
+  "責務": { "fc_string_move": "所有値を移動元から移動先へ移し、移動元を空の状態にする" },
+  "処理": [
+    "移動元・移動先が NULL、または同じ値なら拒否する",
+    "移動先が所有値（所有bit 1）なら、解放し忘れを避けるため拒否する",
+    "値を移動先へ写し、移動元を空の状態（data NULL、長さ0、所有bit 0）にする"
+  ],
+  "引数": {
+    "source": "移動元の値",
+    "destination": "移動先の値。所有値を持たないこと"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数不正や移動先の所有値は FC_STRING_INVALID_ARGUMENT" }],
+  "副作用": { "source": "成功時は空の状態にする。失敗時は変えない", "destination": "成功時に移動元の値を書く" }
+}
+*/
+FcStringStatus fc_string_move(FcStringValue *source, FcStringValue *destination)
+{
+    if (source == NULL || destination == NULL || source == destination) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    if (fc_string_is_owned(destination)) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    *destination = *source;
+    /* 移動元を空にして、移動元の drop で二重に解放しないようにする */
+    string_value_clear(source);
+    return FC_STRING_OK;
+}
+
+/*
+{
+  "責務": { "fc_string_drop": "string の値を破棄する。所有値なら解放関数を1回呼び、値を空の状態に戻す" },
+  "処理": [
+    "値と解放関数が NULL なら拒否する",
+    "所有bitが1なら、data を解放関数へ1回だけ渡す",
+    "literal（所有bit 0）と空の状態では解放しない",
+    "最後に値を空の状態にし、再び drop しても解放しないようにする"
+  ],
+  "引数": {
+    "value": "破棄する値",
+    "free_fn": "解放の境界。所有値の時だけ呼ぶ"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数が NULL なら FC_STRING_INVALID_ARGUMENT" }],
+  "副作用": { "value": "空の状態に戻す", "free_fn": "所有値の時に data を引数として1回呼ぶ" }
+}
+*/
+FcStringStatus fc_string_drop(FcStringValue *value, FcFreeFn free_fn)
+{
+    if (value == NULL || free_fn == NULL) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    if (fc_string_is_owned(value)) {
+        /* 解放の前に値を空にし、解放関数の中で同じ値を見ても二重に解放しないようにする */
+        void *pointer = (void *)value->data;
+
+        string_value_clear(value);
+        free_fn(pointer);
+        return FC_STRING_OK;
+    }
+    string_value_clear(value);
+    return FC_STRING_OK;
+}
