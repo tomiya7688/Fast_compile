@@ -237,7 +237,8 @@ FcTypeStatus fc_eval_const_int(const FcSource *source, const FcAstNode *expr, Fc
 typedef enum {
     FC_STRING_OK = 0,
     FC_STRING_INVALID_ARGUMENT,
-    FC_STRING_TOO_LONG
+    FC_STRING_TOO_LONG,
+    FC_STRING_INDEX_OUT_OF_RANGE
 } FcStringStatus;
 
 /*
@@ -356,5 +357,45 @@ FcStringStatus fc_string_move(FcStringValue *source, FcStringValue *destination)
 }
 */
 FcStringStatus fc_string_drop(FcStringValue *value, FcFreeFn free_fn);
+
+/*
+{
+  "責務": { "fc_string_index": "string の index 番目の byte（UTF-8 の1 byte）を返す（string[index] の値）" },
+  "処理": [
+    "値と出力の書き込み先が NULL なら拒否する",
+    "index が長さ以上（空の状態を含む）なら範囲外として拒否する",
+    "data の index 番目の byte を符号無しで読む"
+  ],
+  "引数": {
+    "value": "調べる値",
+    "index": "0 始まりの byte の位置。負の添字は型の上で表せないため、呼び出し側で拒否する",
+    "byte": "読んだ byte の書き込み先"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数不正は FC_STRING_INVALID_ARGUMENT、範囲外は FC_STRING_INDEX_OUT_OF_RANGE" }],
+  "副作用": { "byte": "成功時だけ読んだ byte を書く。失敗時は書かない" },
+  "補足": ["値は変えない。文字列の内容は immutable", "char 型は持たないので、戻り値は byte（符号無し8bit）"]
+}
+*/
+FcStringStatus fc_string_index(const FcStringValue *value, uint64_t index, unsigned char *byte);
+
+/*
+{
+  "責務": { "fc_string_compare": "2つの string を UTF-8 byte 列として比べ、大小の順序を返す（== と < は、この結果から決める）" },
+  "処理": [
+    "左・右・結果の書き込み先が NULL なら拒否する",
+    "先頭から共通の長さの範囲で byte を符号無しで比べ、最初に違う byte の大小で決める",
+    "全 byte が一致したら、長さの短い方を小さいとする（空の文字列は最小）"
+  ],
+  "引数": {
+    "left": "左の値",
+    "right": "右の値",
+    "order": "結果の書き込み先。左が小さければ -1、等しければ 0、大きければ 1"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数が NULL なら FC_STRING_INVALID_ARGUMENT" }],
+  "副作用": { "order": "成功時だけ結果を書く。失敗時は書かない" },
+  "補足": ["== は order が 0、!= は order が 0 以外。長さが違えば不一致になる", "char 型・Unicode 正規化・locale には依らない"]
+}
+*/
+FcStringStatus fc_string_compare(const FcStringValue *left, const FcStringValue *right, int *order);
 
 #endif

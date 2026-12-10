@@ -1,6 +1,8 @@
 #include "types.h"
 
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* テスト失敗時に行番号と条件式を表示して終了するマクロ */
@@ -644,9 +646,254 @@ static int test_string_move_no_double_free(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_string_index_bytes": "string の添字が UTF-8 の各 byte を返し、範囲外を拒否することを検査する" },
+  "処理": [
+    "ASCII と多 byte の UTF-8（a と é）の各添字が元の byte を返すことを確かめる",
+    "長さと同じ添字と空の状態の添字が範囲外になることを確かめる",
+    "範囲外の時は出力を書き換えないことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_index_bytes(void)
+{
+    /* a は 0x61、é は 0xC3 0xA9 の UTF-8 */
+    static const unsigned char text[] = {0x61, 0xC3, 0xA9};
+    FcStringValue value;
+    unsigned char byte = 0xEE;
+
+    CHECK(fc_string_make_literal(text, 3, &value) == FC_STRING_OK);
+    CHECK(fc_string_length(&value) == 3);
+    CHECK(fc_string_index(&value, 0, &byte) == FC_STRING_OK);
+    CHECK(byte == 0x61);
+    CHECK(fc_string_index(&value, 1, &byte) == FC_STRING_OK);
+    CHECK(byte == 0xC3);
+    CHECK(fc_string_index(&value, 2, &byte) == FC_STRING_OK);
+    CHECK(byte == 0xA9);
+    byte = 0xEE;
+    CHECK(fc_string_index(&value, 3, &byte) == FC_STRING_INDEX_OUT_OF_RANGE);
+    CHECK(byte == 0xEE);
+    CHECK(fc_string_index(&value, UINT64_MAX, &byte) == FC_STRING_INDEX_OUT_OF_RANGE);
+    CHECK(byte == 0xEE);
+    CHECK(fc_string_drop(&value, count_free) == FC_STRING_OK);
+    CHECK(fc_string_index(&value, 0, &byte) == FC_STRING_INDEX_OUT_OF_RANGE);
+    CHECK(byte == 0xEE);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_index_invalid_arguments": "添字の引数不正を拒否し、所有値の添字も読めることを検査する" },
+  "処理": [
+    "値と出力の書き込み先が NULL なら引数不正として拒否する",
+    "所有値（所有bit 1）でも添字が読めることを確かめ、drop で解放することを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_index_invalid_arguments(void)
+{
+    static const char text[] = "xy";
+    char *buffer;
+    FcStringValue value;
+    unsigned char byte = 0;
+
+    free_count = 0;
+    CHECK(fc_string_make_literal(text, 2, &value) == FC_STRING_OK);
+    CHECK(fc_string_index(NULL, 0, &byte) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_index(&value, 0, NULL) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_index(&value, 1, &byte) == FC_STRING_OK);
+    CHECK(byte == 'y');
+    CHECK(fc_string_drop(&value, count_free) == FC_STRING_OK);
+
+    buffer = malloc(2);
+    CHECK(buffer != NULL);
+    buffer[0] = 'p';
+    buffer[1] = 'q';
+    CHECK(fc_string_make_owned(buffer, 2, &value) == FC_STRING_OK);
+    CHECK(fc_string_index(&value, 0, &byte) == FC_STRING_OK);
+    CHECK(byte == 'p');
+    CHECK(fc_string_drop(&value, count_free) == FC_STRING_OK);
+    CHECK(free_count == 1);
+    CHECK(last_freed == buffer);
+    free(buffer);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_compare_length": "長さの違う string の比較が、前方一致の短い方を小さいとすることを検査する" },
+  "処理": [
+    "空の文字列は空でない文字列より小さいことを確かめる",
+    "前方一致の短い文字列は、長い方より小さいことを確かめる",
+    "空同士は等しいことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_compare_length(void)
+{
+    static const char empty[] = "";
+    static const char a[] = "a";
+    static const char ab[] = "ab";
+    FcStringValue zero;
+    FcStringValue value_a;
+    FcStringValue value_ab;
+    int order = 99;
+
+    CHECK(fc_string_make_literal(empty, 0, &zero) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(a, 1, &value_a) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(ab, 2, &value_ab) == FC_STRING_OK);
+    CHECK(fc_string_compare(&zero, &value_a, &order) == FC_STRING_OK);
+    CHECK(order == -1);
+    CHECK(fc_string_compare(&value_a, &zero, &order) == FC_STRING_OK);
+    CHECK(order == 1);
+    CHECK(fc_string_compare(&value_a, &value_ab, &order) == FC_STRING_OK);
+    CHECK(order == -1);
+    CHECK(fc_string_compare(&value_ab, &value_a, &order) == FC_STRING_OK);
+    CHECK(order == 1);
+    CHECK(fc_string_compare(&zero, &zero, &order) == FC_STRING_OK);
+    CHECK(order == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_compare_bytes": "string の比較が UTF-8 byte 列の辞書順であることを検査する" },
+  "処理": [
+    "ASCII の大文字は小文字より小さいことを確かめる",
+    "0x80 以上の byte を符号無しとして比べ、多 byte の文字が ASCII より大きいことを確かめる",
+    "多 byte の UTF-8 同士が、先頭から最初に違う byte で決まることを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_compare_bytes(void)
+{
+    static const char upper_b[] = "B";
+    static const char lower_a[] = "a";
+    static const char lower_z[] = "z";
+    /* é は 0xC3 0xA9、あ は 0xE3 0x81 0x82、い は 0xE3 0x81 0x84 */
+    static const unsigned char e_acute[] = {0xC3, 0xA9};
+    static const unsigned char letter_a[] = {0xE3, 0x81, 0x82};
+    static const unsigned char letter_i[] = {0xE3, 0x81, 0x84};
+    static const unsigned char high[] = {0x80};
+    static const unsigned char del[] = {0x7F};
+    FcStringValue upper;
+    FcStringValue lower;
+    FcStringValue last;
+    FcStringValue accent;
+    FcStringValue ja_a;
+    FcStringValue ja_i;
+    FcStringValue value_high;
+    FcStringValue value_del;
+    int order = 99;
+
+    CHECK(fc_string_make_literal(upper_b, 1, &upper) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(lower_a, 1, &lower) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(lower_z, 1, &last) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(e_acute, 2, &accent) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(letter_a, 3, &ja_a) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(letter_i, 3, &ja_i) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(high, 1, &value_high) == FC_STRING_OK);
+    CHECK(fc_string_make_literal(del, 1, &value_del) == FC_STRING_OK);
+    CHECK(fc_string_compare(&upper, &lower, &order) == FC_STRING_OK);
+    CHECK(order == -1);
+    CHECK(fc_string_compare(&accent, &last, &order) == FC_STRING_OK);
+    CHECK(order == 1);
+    CHECK(fc_string_compare(&ja_a, &ja_i, &order) == FC_STRING_OK);
+    CHECK(order == -1);
+    CHECK(fc_string_compare(&ja_i, &ja_a, &order) == FC_STRING_OK);
+    CHECK(order == 1);
+    CHECK(fc_string_compare(&value_high, &value_del, &order) == FC_STRING_OK);
+    CHECK(order == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_compare_equality": "同じ byte 列の string は所有の有無に関係なく等しく、違う byte 列は等しくないことを検査する" },
+  "処理": [
+    "literal と所有値が同じ UTF-8 の byte 列なら、比較が0になることを確かめる",
+    "同じ長さで1 byte だけ違う列は0以外になることを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_compare_equality(void)
+{
+    static const char text[] = "\xC3\xA9t\xC3\xA9";
+    static const char near[] = "\xC3\xA9t\xC3\xA8";
+    char *buffer;
+    FcStringValue literal;
+    FcStringValue owned;
+    FcStringValue other;
+    int order = 99;
+
+    CHECK(fc_string_make_literal(text, 5, &literal) == FC_STRING_OK);
+    buffer = malloc(5);
+    CHECK(buffer != NULL);
+    memcpy(buffer, text, 5);
+    CHECK(fc_string_make_owned(buffer, 5, &owned) == FC_STRING_OK);
+    CHECK(fc_string_compare(&literal, &owned, &order) == FC_STRING_OK);
+    CHECK(order == 0);
+    CHECK(fc_string_make_literal(near, 5, &other) == FC_STRING_OK);
+    CHECK(fc_string_compare(&literal, &other, &order) == FC_STRING_OK);
+    CHECK(order == 1);
+    CHECK(fc_string_compare(&other, &literal, &order) == FC_STRING_OK);
+    CHECK(order == -1);
+    CHECK(fc_string_drop(&owned, count_free) == FC_STRING_OK);
+    free(buffer);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_string_compare_invalid_arguments": "比較の引数不正を拒否し、出力を変えないことを検査する" },
+  "処理": [
+    "値または結果の書き込み先が NULL なら引数不正として拒否する",
+    "失敗した時は結果を書き換えないことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_string_compare_invalid_arguments(void)
+{
+    static const char text[] = "k";
+    FcStringValue value;
+    int order = 42;
+
+    CHECK(fc_string_make_literal(text, 1, &value) == FC_STRING_OK);
+    CHECK(fc_string_compare(NULL, &value, &order) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_compare(&value, NULL, &order) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(fc_string_compare(&value, &value, NULL) == FC_STRING_INVALID_ARGUMENT);
+    CHECK(order == 42);
+    return 0;
+}
+
 int main(void)
 {
     if (test_string_layout_constants() != 0) {
+        return 1;
+    }
+    if (test_string_index_bytes() != 0) {
+        return 1;
+    }
+    if (test_string_index_invalid_arguments() != 0) {
+        return 1;
+    }
+    if (test_string_compare_length() != 0) {
+        return 1;
+    }
+    if (test_string_compare_bytes() != 0) {
+        return 1;
+    }
+    if (test_string_compare_equality() != 0) {
+        return 1;
+    }
+    if (test_string_compare_invalid_arguments() != 0) {
         return 1;
     }
     if (test_string_literal_is_not_freed() != 0) {

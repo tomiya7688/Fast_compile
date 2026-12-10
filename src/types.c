@@ -834,3 +834,87 @@ FcStringStatus fc_string_drop(FcStringValue *value, FcFreeFn free_fn)
     string_value_clear(value);
     return FC_STRING_OK;
 }
+
+/*
+{
+  "責務": { "fc_string_index": "string の index 番目の byte（UTF-8 の1 byte）を返す（string[index] の値）" },
+  "処理": [
+    "値と出力の書き込み先が NULL なら拒否する",
+    "index が長さ以上（空の状態を含む）なら範囲外として拒否する",
+    "data の index 番目の byte を符号無しで読む"
+  ],
+  "引数": {
+    "value": "調べる値",
+    "index": "0 始まりの byte の位置。負の添字は型の上で表せないため、呼び出し側で拒否する",
+    "byte": "読んだ byte の書き込み先"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数不正は FC_STRING_INVALID_ARGUMENT、範囲外は FC_STRING_INDEX_OUT_OF_RANGE" }],
+  "副作用": { "byte": "成功時だけ読んだ byte を書く。失敗時は書かない" },
+  "補足": ["値は変えない。文字列の内容は immutable", "char 型は持たないので、戻り値は byte（符号無し8bit）"]
+}
+*/
+FcStringStatus fc_string_index(const FcStringValue *value, uint64_t index, unsigned char *byte)
+{
+    uint64_t length;
+
+    if (value == NULL || byte == NULL) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    /* 所有bitを除いた長さで範囲を検査する。空の状態の長さは0なので、どの添字も範囲外になる */
+    length = fc_string_length(value);
+    if (index >= length) {
+        return FC_STRING_INDEX_OUT_OF_RANGE;
+    }
+    *byte = ((const unsigned char *)value->data)[index];
+    return FC_STRING_OK;
+}
+
+/*
+{
+  "責務": { "fc_string_compare": "2つの string を UTF-8 byte 列として比べ、大小の順序を返す（== と < は、この結果から決める）" },
+  "処理": [
+    "左・右・結果の書き込み先が NULL なら拒否する",
+    "先頭から共通の長さの範囲で byte を符号無しで比べ、最初に違う byte の大小で決める",
+    "全 byte が一致したら、長さの短い方を小さいとする（空の文字列は最小）"
+  ],
+  "引数": {
+    "left": "左の値",
+    "right": "右の値",
+    "order": "結果の書き込み先。左が小さければ -1、等しければ 0、大きければ 1"
+  },
+  "戻り値": [{ "FcStringStatus": "成功は FC_STRING_OK。引数が NULL なら FC_STRING_INVALID_ARGUMENT" }],
+  "副作用": { "order": "成功時だけ結果を書く。失敗時は書かない" },
+  "補足": ["== は order が 0、!= は order が 0 以外。長さが違えば不一致になる", "char 型・Unicode 正規化・locale には依らない"]
+}
+*/
+FcStringStatus fc_string_compare(const FcStringValue *left, const FcStringValue *right, int *order)
+{
+    uint64_t left_length;
+    uint64_t right_length;
+    uint64_t common;
+    int diff;
+
+    if (left == NULL || right == NULL || order == NULL) {
+        return FC_STRING_INVALID_ARGUMENT;
+    }
+    left_length = fc_string_length(left);
+    right_length = fc_string_length(right);
+    common = left_length < right_length ? left_length : right_length;
+    /* memcmp は byte を符号無しとして比べるので、0x80 以上の byte も UTF-8 の順序どおりになる。長さ0の時は data を読まない */
+    if (common > 0) {
+        diff = memcmp(left->data, right->data, (size_t)common);
+        if (diff != 0) {
+            *order = diff < 0 ? -1 : 1;
+            return FC_STRING_OK;
+        }
+    }
+    /* 共通の範囲が一致したら、長さの短い方を小さいとする */
+    if (left_length < right_length) {
+        *order = -1;
+    } else if (left_length > right_length) {
+        *order = 1;
+    } else {
+        *order = 0;
+    }
+    return FC_STRING_OK;
+}
