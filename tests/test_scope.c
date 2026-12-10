@@ -722,9 +722,86 @@ static int test_move_ownership(void)
     return 0;
 }
 
+/* 借用（&T）: 引数に限って読み取り専用で渡せ、保存・変更・move・値としての使用は拒否する */
+static int test_borrow_references(void)
+{
+    /* 有効: &名前 の引数、借用の再渡し、field の読み取り、move-only の借用、グローバルの借用、同じ呼び出しの別の move */
+    CHECK(expect_ok("fn read(n: &int) -> int { return 0; } fn f(void) -> int { const v: int = 1; return read(&v); }") == 0);
+    CHECK(expect_ok("struct Point { x: int; } fn length(p: &Point) -> int { return p.x; }") == 0);
+    CHECK(expect_ok("fn read(n: &int) -> int { return 0; } fn f(n: &int) -> int { return read(n); }") == 0);
+    CHECK(expect_ok("fn take(s: &string) -> int { return 0; } fn f(s: string) -> int { return take(&s); }") == 0);
+    CHECK(expect_ok("fn read(n: &int) -> int { return 0; } fn f(void) -> int { var v = 1; v = read(&v); return v; }") == 0);
+    CHECK(expect_ok("const g: int = 1; fn read(n: &int) -> int { return 0; } fn f(void) -> int { return read(&g); }") == 0);
+    CHECK(expect_ok("fn read(n: &string, s: string) -> int { return 0; } fn f(s: string, t: string) -> int { return read(&s, move t); }") == 0);
+
+    /* 保存の拒否: return・変数・代入・グローバルへ借用を入れると、借用の値の位置で拒否する */
+    CHECK(expect_error("fn f(n: &int) -> int { return n; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 31) == 0);
+    CHECK(expect_error("fn f(void) -> int { const v: int = 1; return &v; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 46) == 0);
+    CHECK(expect_error("fn f(void) { const v: int = 1; const r = &v; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 42) == 0);
+    CHECK(expect_error("fn f(n: &int) { const r = n; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 27) == 0);
+    CHECK(expect_error("fn f(n: &int) { var x = 1; x = n; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 32) == 0);
+    CHECK(expect_error("const v: int = 1; const g = &v;", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 29) == 0);
+
+    /* 借用型の配置: 戻り値・変数・field・グローバルの型に書けない。位置は & */
+    CHECK(expect_error("fn f(void) -> &int { return 0; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 15) == 0);
+    CHECK(expect_error("fn f(void) { var r: &int = 1; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 21) == 0);
+    CHECK(expect_error("var g: &int = 1;", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 8) == 0);
+    CHECK(expect_error("struct Box { x: &int; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 17) == 0);
+    /* メソッドの引数に借用は使えない。メソッド呼び出しの引数は検査しないため */
+    CHECK(expect_error("struct P { x: int; } fn P.m(p: &int) { }", FC_SCOPE_BORROW_INVALID,
+        "メソッドの引数に借用は使えません", 1, 32) == 0);
+
+    /* 使い方の誤り: 名前でない・値の引数・借用の値の式・変更・move・借り直し */
+    CHECK(expect_error("struct P { x: int; } fn read(n: &int) -> int { return 0; } fn f(p: P) -> int { return read(&p.x); }",
+        FC_SCOPE_BORROW_INVALID, "借用は名前1つにだけ使えます", 1, 92) == 0);
+    CHECK(expect_error("fn read(n: int) -> int { return n; } fn f(void) -> int { const v: int = 1; return read(&v); }",
+        FC_SCOPE_BORROW_INVALID, "借用は &T の引数にだけ渡せます", 1, 88) == 0);
+    CHECK(expect_error("fn read(n: &int) -> int { return 0; } fn f(void) -> int { const v: int = 1; return read(v); }",
+        FC_SCOPE_BORROW_INVALID, "&T の引数には &名前 か借用の名前を渡してください", 1, 89) == 0);
+    CHECK(expect_error("fn f(n: &int) -> int { const m = n + 1; return 0; }", FC_SCOPE_BORROW_INVALID,
+        "借用は &T の引数にだけ渡せます", 1, 34) == 0);
+    CHECK(expect_error("fn read(n: int) -> int { return n; } fn f(n: &int) -> int { return read(n); }",
+        FC_SCOPE_BORROW_INVALID, "借用は &T の引数にだけ渡せます", 1, 73) == 0);
+    CHECK(expect_error("struct P { x: int; } fn P.m(void) { } fn f(p: P) { p.m(&p); }", FC_SCOPE_BORROW_INVALID,
+        "借用は &T の引数にだけ渡せます", 1, 56) == 0);
+    CHECK(expect_error("fn f(n: &int) { n = 2; }", FC_SCOPE_BORROW_INVALID, "借用は変更できません", 1, 17) == 0);
+    CHECK(expect_error("fn f(s: &string) { const t = move s; }", FC_SCOPE_BORROW_INVALID,
+        "借用は move できません", 1, 35) == 0);
+    CHECK(expect_error("fn read(n: &int) -> int { return 0; } fn f(n: &int) -> int { return read(&n); }",
+        FC_SCOPE_BORROW_INVALID, "借用の名前は & で借り直せません", 1, 74) == 0);
+    /* 同じ呼び出しの中で、借用した値を move すると、借用が生きている間に値が移るので拒否する。位置は move */
+    CHECK(expect_error("fn read(n: &string, s: string) -> int { return 0; } fn f(s: string) -> int { return read(&s, move s); }",
+        FC_SCOPE_BORROW_INVALID, "借用中の値は、同じ呼び出しの中で move できません", 1, 94) == 0);
+    /* 借用の型は引数の型と照合する。位置は & */
+    CHECK(expect_error("fn read(n: &int) -> int { return 0; } fn f(void) -> int { const v: byte = 1; return read(&v); }",
+        FC_SCOPE_TYPE_MISMATCH, "引数の型が宣言の型と一致しません", 1, 90) == 0);
+    /* 関数・型の名前は値ではないので、& で借りられない。位置は & */
+    CHECK(expect_error("fn read(n: &int) -> int { return 0; } fn f(void) -> int { return read(&read); }",
+        FC_SCOPE_BORROW_INVALID, "借用は変数・引数の名前にだけ使えます", 1, 71) == 0);
+    CHECK(expect_error("struct P { x: int; } fn read2(n: &P) -> int { return 0; } fn f(void) -> int { return read2(&P); }",
+        FC_SCOPE_BORROW_INVALID, "借用は変数・引数の名前にだけ使えます", 1, 92) == 0);
+    /* 引数の個数が違う時は、借用の形より先に個数の誤りを報告する。位置は呼び出し */
+    CHECK(expect_error("fn read(n: &int) -> int { return 0; } fn f(v: int) -> int { return read(&v, &v); }",
+        FC_SCOPE_ARGUMENT_COUNT, "引数の個数が関数の引数の個数と一致しません", 1, 68) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_move_ownership() != 0) {
+        return 1;
+    }
+    if (test_borrow_references() != 0) {
         return 1;
     }
     if (test_struct_fields() != 0) {

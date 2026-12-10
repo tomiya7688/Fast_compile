@@ -596,9 +596,47 @@ static int test_move_expression(void)
     return 0;
 }
 
+/* 借用の構文: 型 &T は TYPE_REF の前に BORROW_TYPE を置き、式 &名前 は BORROW にする。& の2項演算は従来どおり */
+static int test_borrow_syntax(void)
+{
+    FcDiagnostic diagnostic;
+    FcAstNode *program;
+
+    /* 引数の型 &T は BORROW_TYPE にし、子に TYPE_REF を持つ */
+    CHECK(expect_dump("fn f(p: &int) { }",
+        "PROGRAM 1:1-1:18\n"
+        "  FUNCTION 1:1-1:18\n"
+        "    IDENT 1:4-1:5\n"
+        "    PARAM 1:6-1:13\n"
+        "      IDENT 1:6-1:7\n"
+        "      BORROW_TYPE 1:9-1:13\n"
+        "        TYPE_REF 1:10-1:13\n"
+        "    BLOCK 1:15-1:18\n") == 0);
+
+    /* 式 &名前 は BORROW にし、範囲は & から名前の終わりまで */
+    CHECK(expect_dump("const b = &a;",
+        "PROGRAM 1:1-1:14\n"
+        "  VAR_DECL 1:1-1:14\n"
+        "    IDENT 1:7-1:8\n"
+        "    BORROW 1:11-1:13\n"
+        "      IDENT 1:12-1:13\n") == 0);
+
+    /* 二項の & は、借用の構文を足した後も従来どおり解析できる */
+    program = parse_text("const c = a & b;", &diagnostic);
+    CHECK(program != NULL);
+    fc_ast_free(program);
+
+    /* 型の & の後ろに型名がなければ、型が必要だと位置付きで拒否する */
+    CHECK(expect_error("fn f(p: &) { }", "型が必要です", 1, 10) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_move_expression() != 0) {
+        return 1;
+    }
+    if (test_borrow_syntax() != 0) {
         return 1;
     }
     if (test_minimal_functions() != 0) {

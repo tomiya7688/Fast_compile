@@ -51,7 +51,9 @@ typedef enum {
     "MEMBER: 子は左の式と IDENT（メンバー名）の順。値の `.` を表す",
     "CALL: 子は呼び出す式と、引数の式の列",
     "EXPR_STMT: 子は式1つ。式だけの文（`;` で終わる）",
-    "MOVE: 子はオペランド1つ（移動する式）。範囲は move から、オペランドの終わりまで"
+    "MOVE: 子はオペランド1つ（移動する式）。範囲は move から、オペランドの終わりまで",
+    "BORROW_TYPE: 借用の型 `&T`。子は TYPE_REF 1つ（T）。範囲は & から T の終わりまで。引数の型にだけ置く（配置の検査は名前検査）",
+    "BORROW: 借用の式 `&名前`。子はオペランド1つ（名前であることは名前検査が判断する）。範囲は & からオペランドの終わりまで"
   ]
 }
 */
@@ -89,7 +91,9 @@ typedef enum {
     FC_AST_MEMBER,
     FC_AST_CALL,
     FC_AST_EXPR_STMT,
-    FC_AST_MOVE
+    FC_AST_MOVE,
+    FC_AST_BORROW_TYPE,
+    FC_AST_BORROW
 } FcAstKind;
 
 /*

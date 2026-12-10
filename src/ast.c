@@ -177,6 +177,8 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_CALL: return "CALL";
     case FC_AST_EXPR_STMT: return "EXPR_STMT";
     case FC_AST_MOVE: return "MOVE";
+    case FC_AST_BORROW_TYPE: return "BORROW_TYPE";
+    case FC_AST_BORROW: return "BORROW";
     default: return "UNKNOWN";
     }
 }

@@ -90,6 +90,17 @@ typedef struct {
 
 /* move-only のフィールドを値として読んだ時の説明文。位置はメンバーの名前 */
 #define MESSAGE_MOVE_FIELD "move-only のフィールドは値として使えません"
+#define MESSAGE_BORROW_VALUE "借用は &T の引数にだけ渡せます"
+#define MESSAGE_BORROW_ARG "&T の引数には &名前 か借用の名前を渡してください"
+#define MESSAGE_BORROW_NAME "借用は名前1つにだけ使えます"
+#define MESSAGE_BORROW_TARGET "借用は変数・引数の名前にだけ使えます"
+#define MESSAGE_BORROW_REBORROW "借用の名前は & で借り直せません"
+#define MESSAGE_BORROW_ASSIGN "借用は変更できません"
+#define MESSAGE_BORROW_MOVE "借用は move できません"
+#define MESSAGE_BORROW_OVERLAP "借用中の値は、同じ呼び出しの中で move できません"
+#define MESSAGE_BORROW_METHOD "メソッドの引数に借用は使えません"
+#define MESSAGE_BORROW_ESCAPE "借用は変数・代入・return・field・グローバルに保存できません"
+#define MESSAGE_BORROW_TYPE "借用型は戻り値・変数・field・グローバルの型に書けません"
 
 /* string のフィールドに既定値を書いた時の説明文。位置は既定値 */
 #define MESSAGE_STRING_DEFAULT "string のフィールドには既定値を書けません"
@@ -922,6 +933,93 @@ static FcTypeKind declared_return_type(const Checker *checker, const FcAstNode *
 
 /*
 {
+  "責務": { "param_type_node": "引数の型名（TYPE_REF）を返す。借用の型 &T なら、その中の T の TYPE_REF を返す" },
+  "処理": [
+    "子が2つでなければNULLを返す",
+    "2番目の子が BORROW_TYPE なら、その子（TYPE_REF）を型名とする",
+    "型名が取り出せない、または TYPE_REF でなければNULLを返す"
+  ],
+  "引数": { "param": "PARAMノード。子は IDENT と型（TYPE_REF または BORROW_TYPE）の順" },
+  "戻り値": [{ "const FcAstNode *": "型名のTYPE_REF。無ければNULL" }]
+}
+*/
+static const FcAstNode *param_type_node(const FcAstNode *param)
+{
+    const FcAstNode *type;
+
+    if (param->child_count != 2) {
+        return NULL;
+    }
+    type = param->children[1];
+    if (type->kind == FC_AST_BORROW_TYPE) {
+        type = type->child_count == 1 ? type->children[0] : NULL;
+    }
+    if (type == NULL || type->kind != FC_AST_TYPE_REF) {
+        return NULL;
+    }
+    return type;
+}
+
+/*
+{
+  "責務": { "param_is_borrow": "引数の型が借用の型 &T かを調べる" },
+  "引数": { "param": "PARAMノード" },
+  "戻り値": [{ "int": "借用の型なら1、それ以外は0" }]
+}
+*/
+static int param_is_borrow(const FcAstNode *param)
+{
+    return param->child_count == 2 && param->children[1]->kind == FC_AST_BORROW_TYPE;
+}
+
+/*
+{
+  "責務": { "nth_param": "関数の署名の index 番目（0始まり）の引数（PARAM）を返す" },
+  "引数": {
+    "signature": "FUNCTION ノード（子に PARAM を持つ）",
+    "index": "引数の位置（0始まり）"
+  },
+  "戻り値": [{ "const FcAstNode *": "PARAMノード。位置が引数の個数を超えるときはNULL" }]
+}
+*/
+static const FcAstNode *nth_param(const FcAstNode *signature, size_t index)
+{
+    size_t i;
+    size_t seen = 0;
+
+    for (i = 0; i < signature->child_count; i++) {
+        if (signature->children[i]->kind == FC_AST_PARAM) {
+            if (seen == index) {
+                return signature->children[i];
+            }
+            seen += 1;
+        }
+    }
+    return NULL;
+}
+
+/*
+{
+  "責務": { "param_count": "関数の署名の引数（PARAM）の個数を数える" },
+  "引数": { "signature": "FUNCTION ノード（子に PARAM を持つ）" },
+  "戻り値": [{ "size_t": "PARAM の個数" }]
+}
+*/
+static size_t param_count(const FcAstNode *signature)
+{
+    size_t i;
+    size_t count = 0;
+
+    for (i = 0; i < signature->child_count; i++) {
+        if (signature->children[i]->kind == FC_AST_PARAM) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/*
+{
   "責務": { "param_type": "PARAMの型を求める。型が組み込みでなければ FC_TYPE_NONE" },
   "処理": ["子の2番目がTYPE_REFならその綴りを fc_type_from_name で型にする", "それ以外は FC_TYPE_NONE"],
   "引数": {
@@ -933,10 +1031,12 @@ static FcTypeKind declared_return_type(const Checker *checker, const FcAstNode *
 */
 static FcTypeKind param_type(const Checker *checker, const FcAstNode *param)
 {
-    if (param->child_count != 2 || param->children[1]->kind != FC_AST_TYPE_REF) {
+    const FcAstNode *type = param_type_node(param);
+
+    if (type == NULL) {
         return FC_TYPE_NONE;
     }
-    return fc_type_from_name(checker->source, param->children[1]->span);
+    return fc_type_from_name(checker->source, type->span);
 }
 
 /*
@@ -1001,10 +1101,14 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
     /* 登録したばかりの宣言は最も内側にあるので、find_symbol はそれを返す */
     symbol = find_symbol(checker->table, checker->source, param->children[0]->span);
     if (symbol != NULL) {
+        const FcAstNode *type = param_type_node(param);
+
         symbol->type = param_type(checker, param);
-        if (param->child_count == 2 && param->children[1]->kind == FC_AST_TYPE_REF) {
-            record_struct_type(checker, param->children[1], symbol);
-            symbol->is_move_only = type_is_move_only(checker, param->children[1]->span);
+        symbol->is_borrow = param_is_borrow(param);
+        if (type != NULL) {
+            record_struct_type(checker, type, symbol);
+            /* 借用は所有しないので、move-only の型でも move-only にしない */
+            symbol->is_move_only = symbol->is_borrow ? 0 : type_is_move_only(checker, type->span);
         }
     }
     return FC_SCOPE_OK;
@@ -1025,7 +1129,7 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
 static FcScopeStatus check_param_type(Checker *checker, const FcAstNode *param)
 {
     if (param_type(checker, param) == FC_TYPE_VOID) {
-        set_diagnostic(checker, param->children[1]->span, MESSAGE_VOID_PARAM);
+        set_diagnostic(checker, param_type_node(param)->span, MESSAGE_VOID_PARAM);
         return FC_SCOPE_INVALID_SIGNATURE;
     }
     return FC_SCOPE_OK;
@@ -1123,7 +1227,7 @@ static FcScopeStatus check_return(Checker *checker, const FcAstNode *node)
     "呼び出す式がIDENTでなければ成功とする（メンバー呼び出しは検査しない）",
     "名前を見えている宣言から探し、署名のある関数でなければ成功とする",
     "引数の個数が宣言のPARAMの数と違えば、呼び出しの位置で拒否する",
-    "各引数は、対応する引数の型への代入と同じ規則で照合し、整数リテラルは型の範囲で検査する"
+    "各引数は、対応する引数の型への代入と同じ規則で照合し、整数リテラルは型の範囲で検査する。借用の引数（&T）は、&名前 のオペランドの型を借用の型と同じ規則で照合する"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -1173,6 +1277,16 @@ static FcScopeStatus check_call(Checker *checker, const FcAstNode *node)
         arg = node->children[arg_index];
         arg_index += 1;
         declared = param_type(checker, param);
+        /* 借用の引数は &名前 の形（resolve_call_arg が検査済み）なので、借りる名前の型を照合する */
+        if (param_is_borrow(param)) {
+            const FcAstNode *operand = arg->kind == FC_AST_BORROW ? arg->children[0] : arg;
+
+            if (!is_assignable(declared, infer_expr(checker, operand))) {
+                set_diagnostic(checker, arg->span, MESSAGE_ARGUMENT_TYPE);
+                return FC_SCOPE_TYPE_MISMATCH;
+            }
+            continue;
+        }
         if (!is_assignable(declared, infer_expr(checker, arg))) {
             set_diagnostic(checker, arg->span, MESSAGE_ARGUMENT_TYPE);
             return FC_SCOPE_TYPE_MISMATCH;
@@ -1679,6 +1793,7 @@ static int stmt_exits(const FcAstNode *node)
     "`this` を move として使えば読み取り専用として拒否する。値として使い、受け手の型が move-only なら拒否する",
     "true・false は bool のリテラルなので、宣言に解決せず参照にも記録せず通す",
     "それ以外は fc_scope_lookup で探し、見つからなければ位置付きで報告する",
+    "借用（is_borrow）の名前は読み取りの借用（USE_BORROW）だけ通し、代入・move・値としての使用は借用の拒否の状態で拒否する",
     "代入先以外で、移動済みの値なら拒否する",
     "値として使う時、宣言が move-only なら拒否する",
     "move として使う時、外側の loop で宣言された値は、`名前 = move 名前` の代入でなければ拒否する",
@@ -1729,6 +1844,21 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident, UseMode 
         set_diagnostic(checker, ident->span, MESSAGE_MOVED);
         return FC_SCOPE_MOVED;
     }
+    /* 借用は読み取り専用の一時的な参照なので、値としての使用・代入・move を拒否する（読み取りの位置だけ許す） */
+    if (found->is_borrow) {
+        if (mode == USE_ASSIGN) {
+            set_diagnostic(checker, ident->span, MESSAGE_BORROW_ASSIGN);
+            return FC_SCOPE_BORROW_INVALID;
+        }
+        if (mode == USE_MOVE) {
+            set_diagnostic(checker, ident->span, MESSAGE_BORROW_MOVE);
+            return FC_SCOPE_BORROW_INVALID;
+        }
+        if (mode == USE_VALUE) {
+            set_diagnostic(checker, ident->span, MESSAGE_BORROW_VALUE);
+            return FC_SCOPE_BORROW_INVALID;
+        }
+    }
     if (mode == USE_VALUE && found->is_move_only) {
         set_diagnostic(checker, ident->span, MESSAGE_MOVE_REQUIRED);
         return FC_SCOPE_MOVE_REQUIRED;
@@ -1751,6 +1881,7 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident, UseMode 
     "`this` は use_name に任せて、読み取り専用として拒否させる",
     "宣言が見えなければ use_name に任せて未定義として拒否させる",
     "宣言が move-only でなければ拒否する。グローバルの値は、関数ごとの状態を持たないので拒否する",
+    "借用（is_borrow）の名前は move できないので、借用の拒否の状態で拒否する",
     "use_name で move として検査し、成功したら宣言を move 済みにする"
   ],
   "引数": {
@@ -1775,6 +1906,10 @@ static FcScopeStatus move_name(Checker *checker, const FcAstNode *operand)
         return FC_SCOPE_MOVE_INVALID;
     }
     found = fc_scope_lookup(checker->table, checker->source, operand->span);
+    if (found != NULL && found->is_borrow) {
+        set_diagnostic(checker, operand->span, MESSAGE_BORROW_MOVE);
+        return FC_SCOPE_BORROW_INVALID;
+    }
     if (found != NULL && found->kind == FC_SYMBOL_GLOBAL) {
         set_diagnostic(checker, operand->span, MESSAGE_MOVE_GLOBAL);
         return FC_SCOPE_MOVE_INVALID;
@@ -1970,11 +2105,229 @@ static FcScopeStatus resolve_callee(Checker *checker, const FcAstNode *callee)
 
 /*
 {
+  "責務": { "is_borrow_name": "名前（IDENT）が借用の引数を指しているかを調べる" },
+  "引数": { "checker": "検査の状態", "node": "式のノード" },
+  "戻り値": [{ "int": "借用の引数の名前なら1、それ以外は0" }]
+}
+*/
+static int is_borrow_name(const Checker *checker, const FcAstNode *node)
+{
+    const FcSymbol *found;
+
+    if (node->kind != FC_AST_IDENT) {
+        return 0;
+    }
+    found = fc_scope_lookup(checker->table, checker->source, node->span);
+    return found != NULL && found->is_borrow;
+}
+
+/*
+{
+  "責務": { "is_borrow_value": "式が借用の値（&名前、または借用の名前）かを調べる。保存の位置で拒否するために使う" },
+  "引数": { "checker": "検査の状態", "node": "式のノード" },
+  "戻り値": [{ "int": "借用の値なら1、それ以外は0" }]
+}
+*/
+static int is_borrow_value(const Checker *checker, const FcAstNode *node)
+{
+    return node->kind == FC_AST_BORROW || is_borrow_name(checker, node);
+}
+
+/*
+{
+  "責務": { "check_borrow_store": "借用の値を変数・代入・return・field・グローバルへ保存しようとしたら、値の位置で拒否する" },
+  "処理": ["値が借用の値（is_borrow_value）なら、値の位置で FC_SCOPE_BORROW_ESCAPE として拒否する", "それ以外は成功とする"],
+  "引数": { "checker": "検査の状態", "value": "保存される式のノード" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。借用の保存は FC_SCOPE_BORROW_ESCAPE" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_borrow_store(Checker *checker, const FcAstNode *value)
+{
+    if (is_borrow_value(checker, value)) {
+        set_diagnostic(checker, value->span, MESSAGE_BORROW_ESCAPE);
+        return FC_SCOPE_BORROW_ESCAPE;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "resolve_borrow_operand": "`&名前` の名前を検査し、読み取りの借用として使用を記録する" },
+  "処理": [
+    "オペランドが名前（IDENT）でない、または bool のリテラルなら、& の位置で拒否する",
+    "オペランドが借用の名前なら、借用の再借用として & の位置で拒否する",
+    "オペランドが関数・型の名前なら、値ではないので & の位置で拒否する",
+    "それ以外は use_name で読み取りとして検査する（move 済みは拒否し、move-only でも移動しない）"
+  ],
+  "引数": { "checker": "検査の状態", "borrow": "BORROW ノード。子はオペランド1つ" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。拒否は FC_SCOPE_BORROW_INVALID、未定義・move 済みはその状態" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く", "references": "成功時に参照を1件記録する" }
+}
+*/
+static FcScopeStatus resolve_borrow_operand(Checker *checker, const FcAstNode *borrow)
+{
+    const FcAstNode *operand = borrow->children[0];
+    const FcSymbol *found;
+
+    if (operand->kind != FC_AST_IDENT || is_bool_literal(checker->source, operand->span)) {
+        set_diagnostic(checker, borrow->span, MESSAGE_BORROW_NAME);
+        return FC_SCOPE_BORROW_INVALID;
+    }
+    if (is_borrow_name(checker, operand)) {
+        set_diagnostic(checker, borrow->span, MESSAGE_BORROW_REBORROW);
+        return FC_SCOPE_BORROW_INVALID;
+    }
+    /* 関数・型の名前は値ではないので、借用できない */
+    found = fc_scope_lookup(checker->table, checker->source, operand->span);
+    if (found != NULL && (found->kind == FC_SYMBOL_FUNCTION || found->kind == FC_SYMBOL_TYPE)) {
+        set_diagnostic(checker, borrow->span, MESSAGE_BORROW_TARGET);
+        return FC_SCOPE_BORROW_INVALID;
+    }
+    return use_name(checker, operand, USE_BORROW);
+}
+
+/*
+{
+  "責務": { "resolve_call_arg": "関数呼び出しの1つの引数を検査する。借用の引数は &名前 か借用の名前だけを受け入れ、値の引数には借用を渡さない" },
+  "処理": [
+    "引数が BORROW なら、対応する引数が借用の型のときだけ resolve_borrow_operand で検査し、それ以外は値の引数への借用として拒否する",
+    "引数が借用の名前なら、借用の引数へは読み取りとして渡し、値の引数へは拒否する",
+    "対応する引数が借用の型なら、&名前 でも借用の名前でもない引数は拒否する",
+    "それ以外は resolve_expr で検査する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "arg": "引数の式のノード",
+    "param": "対応する引数の PARAM。位置が無い・関数に解決されない時は NULL"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。借用の形の誤りは FC_SCOPE_BORROW_INVALID、それ以外はその検査の状態" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus resolve_call_arg(Checker *checker, const FcAstNode *arg, const FcAstNode *param)
+{
+    int borrow_param = param != NULL && param_is_borrow(param);
+
+    if (arg->kind == FC_AST_BORROW) {
+        if (!borrow_param) {
+            set_diagnostic(checker, arg->span, MESSAGE_BORROW_VALUE);
+            return FC_SCOPE_BORROW_INVALID;
+        }
+        return resolve_borrow_operand(checker, arg);
+    }
+    if (is_borrow_name(checker, arg)) {
+        if (!borrow_param) {
+            set_diagnostic(checker, arg->span, MESSAGE_BORROW_VALUE);
+            return FC_SCOPE_BORROW_INVALID;
+        }
+        return use_name(checker, arg, USE_BORROW);
+    }
+    if (borrow_param) {
+        set_diagnostic(checker, arg->span, MESSAGE_BORROW_ARG);
+        return FC_SCOPE_BORROW_INVALID;
+    }
+    return resolve_expr(checker, arg);
+}
+
+/*
+{
+  "責務": { "call_signature": "呼び出しの名前が関数に解決されるなら、その署名（FUNCTION）を返す" },
+  "引数": { "checker": "検査の状態", "node": "CALLノード" },
+  "戻り値": [{ "const FcAstNode *": "関数の署名。呼び出す式が関数の名前でなければNULL" }]
+}
+*/
+static const FcAstNode *call_signature(const Checker *checker, const FcAstNode *node)
+{
+    const FcSymbol *found;
+
+    if (node->children[0]->kind != FC_AST_IDENT) {
+        return NULL;
+    }
+    found = fc_scope_lookup(checker->table, checker->source, node->children[0]->span);
+    if (found == NULL || found->kind != FC_SYMBOL_FUNCTION) {
+        return NULL;
+    }
+    return found->signature;
+}
+
+/*
+{
+  "責務": { "find_move_of": "式の中で、指定した名前を move している MOVE ノードを探す" },
+  "引数": {
+    "checker": "検査の状態",
+    "node": "探す式のノード（NULLなら見つからない）",
+    "name": "借用している名前の範囲"
+  },
+  "戻り値": [{ "const FcAstNode *": "名前を move する MOVE ノード。無ければNULL" }]
+}
+*/
+static const FcAstNode *find_move_of(const Checker *checker, const FcAstNode *node, FcSpan name)
+{
+    const FcAstNode *found;
+    size_t i;
+
+    if (node == NULL) {
+        return NULL;
+    }
+    if (node->kind == FC_AST_MOVE && node->child_count == 1 && node->children[0]->kind == FC_AST_IDENT
+        && span_same_text(checker->source, node->children[0]->span, name)) {
+        return node;
+    }
+    for (i = 0; i < node->child_count; i++) {
+        found = find_move_of(checker, node->children[i], name);
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+/*
+{
+  "責務": { "check_borrow_overlap": "同じ呼び出しの中で、借用した値を別の引数が move していないかを調べる" },
+  "処理": [
+    "引数のうち、借用（&名前）の引数を順に見る",
+    "その名前を、ほかの引数の中で move していれば、move の位置で拒否する"
+  ],
+  "引数": { "checker": "検査の状態", "node": "CALLノード。子は呼び出す式と引数の列" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。重なりは FC_SCOPE_BORROW_INVALID" }],
+  "副作用": { "diagnostic": "重なった時に move の位置と説明を書く" },
+  "補足": ["借用は呼び出しの間だけ生きるので、同じ呼び出しの中での move だけを調べる"]
+}
+*/
+static FcScopeStatus check_borrow_overlap(Checker *checker, const FcAstNode *node)
+{
+    size_t i;
+    size_t j;
+    const FcAstNode *moved;
+
+    for (i = 1; i < node->child_count; i++) {
+        if (node->children[i]->kind != FC_AST_BORROW) {
+            continue;
+        }
+        for (j = 1; j < node->child_count; j++) {
+            if (j == i) {
+                continue;
+            }
+            moved = find_move_of(checker, node->children[j], node->children[i]->children[0]->span);
+            if (moved != NULL) {
+                set_diagnostic(checker, moved->span, MESSAGE_BORROW_OVERLAP);
+                return FC_SCOPE_BORROW_INVALID;
+            }
+        }
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "resolve_expr": "式の中で使われている名前を検査する。二項演算は子の検査の後に両辺の型を照合する" },
   "処理": [
-    "IDENTは値としての使用として検査する。move-only の値は move なしでは拒否する",
+    "IDENTは値としての使用として検査する。move-only の値は move なしでは拒否する。借用の名前は値として使えないので拒否する",
+    "BORROWは、&T の引数の位置以外では値として拒否する（引数の位置は resolve_call_arg で検査する）",
     "MEMBERは左の式を resolve_borrow で検査し、check_member で値として解決する。move-only の field は拒否する",
-    "CALLは呼び出す式を resolve_callee で解決し、引数を順に検査してから check_call で照合する",
+    "CALLは呼び出す式を resolve_callee で解決し、個数が違えば引数より先に check_call で個数を報告する。引数は resolve_call_arg で順に検査し、借用の move の重なりを確かめてから check_call で照合する",
     "MOVEは、オペランドを move_name で検査し、値を move 済みにする",
     "QUALIFIED・MODULE_PATHは検査しない（別のpackageの名前は後段）",
     "BINARYは子の式を検査した後、check_binary_operands で両辺の型を照合する",
@@ -1990,6 +2343,7 @@ static FcScopeStatus resolve_callee(Checker *checker, const FcAstNode *callee)
 static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
 {
     FcScopeStatus status;
+    const FcAstNode *signature;
     size_t i;
 
     if (node == NULL) {
@@ -2006,6 +2360,10 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
         return check_member(checker, node, 0, 1);
     case FC_AST_MOVE:
         return move_name(checker, node->children[0]);
+    case FC_AST_BORROW:
+        /* 借用の式は関数の引数の位置でだけ使える。CALL の引数は、この分岐に来る前に resolve_call_arg が検査する */
+        set_diagnostic(checker, node->span, MESSAGE_BORROW_VALUE);
+        return FC_SCOPE_BORROW_INVALID;
     case FC_AST_QUALIFIED:
     case FC_AST_MODULE_PATH:
         return FC_SCOPE_OK;
@@ -2014,8 +2372,20 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
         if (status != FC_SCOPE_OK) {
             return status;
         }
+        signature = call_signature(checker, node);
+        if (signature != NULL && param_count(signature) != node->child_count - 1) {
+            /* 個数が違う時は、引数の借用の形より先に個数の誤りを check_call で報告する */
+            return check_call(checker, node);
+        }
         for (i = 1; i < node->child_count; i++) {
-            status = resolve_expr(checker, node->children[i]);
+            status = resolve_call_arg(checker, node->children[i],
+                signature == NULL ? NULL : nth_param(signature, i - 1));
+            if (status != FC_SCOPE_OK) {
+                return status;
+            }
+        }
+        if (signature != NULL) {
+            status = check_borrow_overlap(checker, node);
             if (status != FC_SCOPE_OK) {
                 return status;
             }
@@ -2094,7 +2464,11 @@ static FcScopeStatus resolve_block_body(Checker *checker, const FcAstNode *block
 */
 static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
 {
-    FcScopeStatus status = resolve_expr(checker, node->children[node->child_count - 1]);
+    FcScopeStatus status = check_borrow_store(checker, node->children[node->child_count - 1]);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    status = resolve_expr(checker, node->children[node->child_count - 1]);
 
     if (status != FC_SCOPE_OK) {
         return status;
@@ -2113,6 +2487,7 @@ static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
     "メソッドの中で代入先が this なら、読み取り専用として代入先の位置で拒否する",
     "代入先の名前を USE_ASSIGN で検査し、参照を記録する。代入先が move 済みでも拒否しない",
     "代入先が const なら、代入先の位置で拒否する",
+    "代入先が借用の名前なら、借用の拒否の状態で拒否する。値が借用（&名前 や借用の名前）なら、check_borrow_store で保存として拒否する",
     "値の式の名前を、代入先を記録した状態で検査する（`代入先 = move 代入先` を loop の中で許すため）",
     "値の検査が成功したら、代入先を move 済みでなくする（再初期化）",
     "代入先の型が決まっていれば、値の推論の型と照合し、整数リテラルだけの値は代入先の型の範囲で検査する"
@@ -2147,6 +2522,10 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
         return FC_SCOPE_CONST_REASSIGN;
     }
     /* 値の中の `代入先 = move 代入先` を loop の中でも許すため、代入先を記録してから値を検査する */
+    status = check_borrow_store(checker, value);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
     checker->assigning = 1;
     checker->assign_name = target->span;
     status = resolve_expr(checker, value);
@@ -2360,6 +2739,10 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
     case FC_AST_RETURN:
         /* 値の式の名前を先に解決し、そのあとで戻り値型と照合する */
         if (node->child_count != 0) {
+            status = check_borrow_store(checker, node->children[0]);
+            if (status != FC_SCOPE_OK) {
+                return status;
+            }
             status = resolve_expr(checker, node->children[0]);
             if (status != FC_SCOPE_OK) {
                 return status;
@@ -2721,6 +3104,10 @@ static FcScopeStatus check_struct_field(Checker *checker, const FcAstNode *node,
     }
     /* FIELDは名前・型・省略可能な既定値の順。既定値がなければ必須の field */
     if (field->child_count == 3) {
+        status = check_borrow_store(checker, field->children[2]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
         status = resolve_expr(checker, field->children[2]);
         if (status != FC_SCOPE_OK) {
             return status;
@@ -2979,6 +3366,10 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
         }
         return FC_SCOPE_OK;
     case FC_AST_VAR_DECL:
+        status = check_borrow_store(checker, node->children[node->child_count - 1]);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
         status = resolve_expr(checker, node->children[node->child_count - 1]);
         if (status != FC_SCOPE_OK) {
             return status;
@@ -2996,6 +3387,51 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
     default:
         return FC_SCOPE_OK;
     }
+}
+
+/*
+{
+  "責務": { "check_borrow_placement": "借用の型 &T を、引数の型以外の位置に書いていないかを、宣言の前に全体で調べる" },
+  "処理": [
+    "子の BORROW_TYPE を見つけたら、親が関数の引数（PARAM の親が FUNCTION）なら許す",
+    "親がメソッドの引数（PARAM の親が METHOD）なら、メソッドの引数に借用は使えないとして拒否する",
+    "それ以外（戻り値・変数・field・グローバル）は、保存先として FC_SCOPE_BORROW_ESCAPE で拒否する",
+    "BORROW_TYPE 以外の子は再帰的に調べる"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "調べるノード",
+    "parent": "node の親の種類（PROGRAM の時は FC_AST_PROGRAM）"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。メソッドの引数は FC_SCOPE_BORROW_INVALID、保存先は FC_SCOPE_BORROW_ESCAPE" }],
+  "副作用": { "diagnostic": "拒否した時に借用型の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_borrow_placement(Checker *checker, const FcAstNode *node, FcAstKind parent)
+{
+    FcScopeStatus status;
+    size_t i;
+
+    for (i = 0; i < node->child_count; i++) {
+        const FcAstNode *child = node->children[i];
+
+        if (child->kind == FC_AST_BORROW_TYPE) {
+            if (node->kind == FC_AST_PARAM && parent == FC_AST_METHOD) {
+                set_diagnostic(checker, child->span, MESSAGE_BORROW_METHOD);
+                return FC_SCOPE_BORROW_INVALID;
+            }
+            if (node->kind != FC_AST_PARAM || parent != FC_AST_FUNCTION) {
+                set_diagnostic(checker, child->span, MESSAGE_BORROW_TYPE);
+                return FC_SCOPE_BORROW_ESCAPE;
+            }
+            continue;
+        }
+        status = check_borrow_placement(checker, child, node->kind);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+    }
+    return FC_SCOPE_OK;
 }
 
 FcScopeTable *fc_scope_table_new(void)
@@ -3094,6 +3530,7 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     table->symbols[table->symbol_count].is_move_only = 0;
     table->symbols[table->symbol_count].moved = 0;
     table->symbols[table->symbol_count].loop_nest = 0;
+    table->symbols[table->symbol_count].is_borrow = 0;
     table->symbol_count += 1;
     return FC_SCOPE_OK;
 }
@@ -3162,6 +3599,8 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
         return FC_SCOPE_OUT_OF_MEMORY;
     }
 
+    /* 借用型の配置は、名前の登録より先に全体を調べる（保存先の型は宣言の順に関係なく拒否する） */
+    status = check_borrow_placement(&checker, program, FC_AST_PROGRAM);
     /* 先に全トップレベル名を登録し、関数の前方参照を許す */
     for (i = 0; i < program->child_count && status == FC_SCOPE_OK; i++) {
         status = declare_top_level(&checker, program->children[i]);

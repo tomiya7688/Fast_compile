@@ -176,7 +176,7 @@ static FcAstNode *parse_var_decl(Parser *p);
 
 /*
 {
-  "責務": { "parse_type": "型名（識別子1つ）を読み、TYPE_REFにする" },
+  "責務": { "parse_type_name": "型名（識別子1つ）を読み、TYPE_REFにする" },
   "処理": ["識別子を1つ読む", "同じ範囲のTYPE_REFノードを作る"],
   "引数": { "p": "解析状態" },
   "戻り値": [{ "FcAstNode *": "TYPE_REFノード。失敗時はNULL" }],
@@ -184,7 +184,7 @@ static FcAstNode *parse_var_decl(Parser *p);
   "エラー": { "型の欠落": "識別子でなければ`型が必要です`" }
 }
 */
-static FcAstNode *parse_type(Parser *p)
+static FcAstNode *parse_type_name(Parser *p)
 {
     FcSpan span = p->current.span;
 
@@ -194,6 +194,49 @@ static FcAstNode *parse_type(Parser *p)
     }
     advance(p);
     return new_node(p, FC_AST_TYPE_REF, span);
+}
+
+/*
+{
+  "責務": { "parse_type": "型を読む。`&T` は借用の型として BORROW_TYPE にし、子に T の TYPE_REF を置く。それ以外は型名を読む" },
+  "処理": [
+    "先頭が & でなければ、parse_type_name で型名を読む",
+    "& なら読み飛ばし、後ろの型名を parse_type_name で読む",
+    "& から型名の終わりまでの範囲の BORROW_TYPE を作り、TYPE_REF を子として入れる"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "TYPE_REFまたはBORROW_TYPEノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "型の欠落": "& の後ろに型名がなければ`型が必要です`" },
+  "補足": ["`&&T` のような二重の借用は、& の後ろを parse_type_name で読むため拒否される"]
+}
+*/
+static FcAstNode *parse_type(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *inner;
+    FcAstNode *node;
+
+    if (p->current.kind != FC_TOKEN_AMP) {
+        return parse_type_name(p);
+    }
+    advance(p);
+    inner = parse_type_name(p);
+    if (inner == NULL) {
+        return NULL;
+    }
+    span.end = inner->span.end;
+    node = new_node(p, FC_AST_BORROW_TYPE, span);
+    if (node == NULL) {
+        fc_ast_free(inner);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、失敗時は親だけを解放する */
+    if (add_child(p, node, inner) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
 }
 
 /*
@@ -598,9 +641,9 @@ static FcAstNode *parse_postfix(Parser *p, FcAstNode *left)
 
 /*
 {
-  "責務": { "parse_unary": "単項演算子（! ~ + -）と前置の move を読み、括弧・単項・MOVE の式にする" },
+  "責務": { "parse_unary": "単項演算子（! ~ + -）と前置の move・& を読み、括弧・単項・MOVE・BORROW の式にする" },
   "処理": [
-    "move なら、オペランドを再帰的に読んでMOVE（子はオペランド1つ）を作る",
+    "move または & なら、オペランドを再帰的に読んで MOVE または BORROW（子はオペランド1つ）を作る",
     "単項演算子でなければparse_primaryに任せる",
     "演算子の位置を持つOPERATORを作り、オペランドを再帰的に読んでUNARYにする"
   ],
@@ -616,16 +659,18 @@ static FcAstNode *parse_unary(Parser *p)
     FcAstNode *op;
     FcAstNode *operand;
     FcAstNode *node;
+    FcAstKind prefix_kind;
 
-    /* move は前置の式で、オペランドの名前を移動する。名前かどうかは検査が判断する */
-    if (p->current.kind == FC_TOKEN_KW_MOVE) {
+    /* move は前置の式で、オペランドの名前を移動する。& は同じ形で、オペランドの名前を借りる。名前かどうかは検査が判断する */
+    if (p->current.kind == FC_TOKEN_KW_MOVE || p->current.kind == FC_TOKEN_AMP) {
+        prefix_kind = p->current.kind == FC_TOKEN_KW_MOVE ? FC_AST_MOVE : FC_AST_BORROW;
         advance(p);
         operand = parse_unary(p);
         if (operand == NULL) {
             return NULL;
         }
         span.end = operand->span.end;
-        node = new_node(p, FC_AST_MOVE, span);
+        node = new_node(p, prefix_kind, span);
         if (node == NULL) {
             fc_ast_free(operand);
             return NULL;
