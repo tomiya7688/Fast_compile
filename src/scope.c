@@ -40,7 +40,8 @@ typedef struct {
     "method_count": "methodsの使用中の数",
     "method_capacity": "methodsの確保済みの要素数",
     "in_method": "メソッドの本体を検査中なら1",
-    "receiver": "検査中のメソッドの受け手の型名の範囲。`this` の解決先になる"
+    "receiver": "検査中のメソッドの受け手の型名の範囲。`this` の解決先になる",
+    "function": "検査中の FUNCTION または METHOD のノード。戻り値型の照合に使う。外側なら NULL。借用であり所有しない"
   }
 }
 */
@@ -54,6 +55,7 @@ typedef struct {
     size_t method_capacity;
     int in_method;
     FcSpan receiver;
+    const FcAstNode *function;
 } Checker;
 
 /* 「this」の説明文。メソッドの本体の外で使われた時に使う */
@@ -162,6 +164,20 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 #define MESSAGE_DECL_TYPE "宣言の型と初期化式の型が一致しません"
 /* 二項演算の両辺の型が合わない時の説明文。位置は演算子 */
 #define MESSAGE_OPERAND_TYPE "演算子の両辺の型が一致しません"
+/* 引数の型に void を書いた時の説明文。位置は型名 */
+#define MESSAGE_VOID_PARAM "void は引数の型に使えません"
+/* main の形が有効な2つ（fn main(void)・fn main(void) -> int）と違う時の説明文 */
+#define MESSAGE_MAIN_SIGNATURE "main は fn main(void) か fn main(void) -> int の形にしてください"
+/* void の関数が値を返した時の説明文。位置は返す式 */
+#define MESSAGE_RETURN_IN_VOID "戻り値のない関数は値を返せません"
+/* 値のある関数で値を省いた return の説明文。位置は return */
+#define MESSAGE_RETURN_MISSING_VALUE "戻り値のある関数は値を返してください"
+/* return の値の型が戻り値型と合わない時の説明文。位置は返す式 */
+#define MESSAGE_RETURN_TYPE "戻り値の型が関数の戻り値型と一致しません"
+/* 呼び出しの引数の個数が宣言と違う時の説明文。位置は呼び出し */
+#define MESSAGE_ARGUMENT_COUNT "引数の個数が関数の引数の個数と一致しません"
+/* 引数の型が宣言の型と合わない時の説明文。位置は引数の式 */
+#define MESSAGE_ARGUMENT_TYPE "引数の型が宣言の型と一致しません"
 
 /*
 {
@@ -497,6 +513,278 @@ static FcScopeStatus check_binary_operands(Checker *checker, const FcAstNode *no
 
 /*
 {
+  "責務": { "return_type_node": "関数またはメソッドの戻り値のTYPE_REFを返す" },
+  "処理": ["子を1番目から見る（先頭は名前か受け手の型なので除く）", "直接の子のTYPE_REFを見つけたら返す（引数の型はPARAMの子なので対象外）"],
+  "引数": { "function": "FUNCTION または METHOD のノード" },
+  "戻り値": [{ "const FcAstNode *": "戻り値のTYPE_REF。省略されていればNULL" }]
+}
+*/
+static const FcAstNode *return_type_node(const FcAstNode *function)
+{
+    size_t i;
+
+    for (i = 1; i < function->child_count; i++) {
+        if (function->children[i]->kind == FC_AST_TYPE_REF) {
+            return function->children[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+{
+  "責務": { "declared_return_type": "関数の戻り値型を求める。省略と void は FC_TYPE_VOID、組み込みでない名前は FC_TYPE_NONE" },
+  "処理": [
+    "関数がNULL、または戻り値のTYPE_REFが無ければ FC_TYPE_VOID とする",
+    "あれば綴りを fc_type_from_name で型にする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "function": "FUNCTION または METHOD のノード。NULLなら void"
+  },
+  "戻り値": [{ "FcTypeKind": "戻り値型" }]
+}
+*/
+static FcTypeKind declared_return_type(const Checker *checker, const FcAstNode *function)
+{
+    const FcAstNode *ret = NULL;
+
+    if (function != NULL) {
+        ret = return_type_node(function);
+    }
+    if (ret == NULL) {
+        return FC_TYPE_VOID;
+    }
+    return fc_type_from_name(checker->source, ret->span);
+}
+
+/*
+{
+  "責務": { "param_type": "PARAMの型を求める。型が組み込みでなければ FC_TYPE_NONE" },
+  "処理": ["子の2番目がTYPE_REFならその綴りを fc_type_from_name で型にする", "それ以外は FC_TYPE_NONE"],
+  "引数": {
+    "checker": "検査の状態",
+    "param": "PARAMノード。子は IDENT と TYPE_REF の順"
+  },
+  "戻り値": [{ "FcTypeKind": "引数の型。未確定なら FC_TYPE_NONE" }]
+}
+*/
+static FcTypeKind param_type(const Checker *checker, const FcAstNode *param)
+{
+    if (param->child_count != 2 || param->children[1]->kind != FC_AST_TYPE_REF) {
+        return FC_TYPE_NONE;
+    }
+    return fc_type_from_name(checker->source, param->children[1]->span);
+}
+
+/*
+{
+  "責務": { "declare_param": "引数の名前を登録し、注釈の型を宣言の型として記録する" },
+  "処理": [
+    "IDENTを PARAM として登録する。重複なら位置付きで報告する",
+    "登録した宣言の type に、引数の注釈の型（組み込みでなければ FC_TYPE_NONE）を書く"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "param": "PARAMノード。子は IDENT と TYPE_REF の順"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。重複・メモリ不足はその状態" }],
+  "副作用": { "table": "名前が1件増える", "diagnostic": "重複時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
+{
+    FcScopeStatus status = declare_name(checker, param->children[0], FC_SYMBOL_PARAM);
+    FcSymbol *symbol;
+
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    /* 登録したばかりの宣言は最も内側にあるので、find_symbol はそれを返す */
+    symbol = find_symbol(checker->table, checker->source, param->children[0]->span);
+    if (symbol != NULL) {
+        symbol->type = param_type(checker, param);
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_param_type":"引数の型に void を書いていないかを検査する。void は引数なしの明示専用で、引数の型には置けない" },
+  "処理": ["PARAMの型が void なら、型名の位置で拒否する"],
+  "引数": {
+    "checker": "検査の状態",
+    "param": "PARAMノード"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。void なら FC_SCOPE_INVALID_SIGNATURE" }],
+  "副作用": { "diagnostic": "void の時に型名の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_param_type(Checker *checker, const FcAstNode *param)
+{
+    if (param_type(checker, param) == FC_TYPE_VOID) {
+        set_diagnostic(checker, param->children[1]->span, MESSAGE_VOID_PARAM);
+        return FC_SCOPE_INVALID_SIGNATURE;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_main_signature": "トップレベルの main が、有効な2つの形のどちらかであるかを検査する" },
+  "処理": [
+    "名前が main でなければ成功とする",
+    "引数（PARAM）が1つでもあれば、最初の引数の位置で拒否する",
+    "戻り値のTYPE_REFがあり、型が int でも void でもなければ、型名の位置で拒否する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "トップレベルの FUNCTION ノード"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。形が違えば FC_SCOPE_INVALID_SIGNATURE" }],
+  "副作用": { "diagnostic": "形が違う時に位置と説明を書く" },
+  "補足": ["メソッド（fn T.main）は関数ではないので、呼び出し元が FUNCTION だけを渡す"]
+}
+*/
+static FcScopeStatus check_main_signature(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *ret;
+    FcTypeKind kind;
+    size_t i;
+
+    if (!span_text_equals(checker->source, node->children[0]->span, "main")) {
+        return FC_SCOPE_OK;
+    }
+    for (i = 1; i < node->child_count; i++) {
+        if (node->children[i]->kind == FC_AST_PARAM) {
+            set_diagnostic(checker, node->children[i]->span, MESSAGE_MAIN_SIGNATURE);
+            return FC_SCOPE_INVALID_SIGNATURE;
+        }
+    }
+    ret = return_type_node(node);
+    if (ret != NULL) {
+        kind = fc_type_from_name(checker->source, ret->span);
+        if (kind != FC_TYPE_INT && kind != FC_TYPE_VOID) {
+            set_diagnostic(checker, ret->span, MESSAGE_MAIN_SIGNATURE);
+            return FC_SCOPE_INVALID_SIGNATURE;
+        }
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_return": "return の値の有無と型を、所属する関数の戻り値型と照合する" },
+  "処理": [
+    "値の無い return は、戻り値型が void の関数だけ通す",
+    "値のある return は、戻り値型が void なら拒否する",
+    "値の型は、戻り値型への代入と同じ規則（is_assignable）で照合する",
+    "整数リテラルだけの値は、戻り値型の範囲で検査する（check_untyped_range）"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "RETURNノード。子は省略可能な式"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。値の有無の違いは FC_SCOPE_RETURN_MISMATCH、型の違いは FC_SCOPE_TYPE_MISMATCH、範囲外は FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "失敗時に位置と説明を書く" },
+  "補足": ["値の式の名前は、呼び出し元で解決済みであること"]
+}
+*/
+static FcScopeStatus check_return(Checker *checker, const FcAstNode *node)
+{
+    FcTypeKind declared = declared_return_type(checker, checker->function);
+    const FcAstNode *value;
+
+    if (node->child_count == 0) {
+        if (declared == FC_TYPE_VOID) {
+            return FC_SCOPE_OK;
+        }
+        set_diagnostic(checker, node->span, MESSAGE_RETURN_MISSING_VALUE);
+        return FC_SCOPE_RETURN_MISMATCH;
+    }
+    value = node->children[0];
+    if (declared == FC_TYPE_VOID) {
+        set_diagnostic(checker, value->span, MESSAGE_RETURN_IN_VOID);
+        return FC_SCOPE_RETURN_MISMATCH;
+    }
+    if (!is_assignable(declared, infer_expr(checker, value))) {
+        set_diagnostic(checker, value->span, MESSAGE_RETURN_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return check_untyped_range(checker, value, declared);
+}
+
+/*
+{
+  "責務": { "check_call": "呼び出す名前が関数に解決されるとき、引数の個数と各引数の型を宣言と照合する" },
+  "処理": [
+    "呼び出す式がIDENTでなければ成功とする（メンバー呼び出しは検査しない）",
+    "名前を見えている宣言から探し、署名のある関数でなければ成功とする",
+    "引数の個数が宣言のPARAMの数と違えば、呼び出しの位置で拒否する",
+    "各引数は、対応する引数の型への代入と同じ規則で照合し、整数リテラルは型の範囲で検査する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "CALLノード。子は呼び出す式と引数の式の列"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。個数が違えば FC_SCOPE_ARGUMENT_COUNT、型が違えば FC_SCOPE_TYPE_MISMATCH、範囲外は FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "失敗時に位置と説明を書く" },
+  "補足": ["引数の式と呼び出す名前は、呼び出し元で解決済みであること"]
+}
+*/
+static FcScopeStatus check_call(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *callee = node->children[0];
+    const FcSymbol *found;
+    const FcAstNode *signature;
+    size_t params = 0;
+    size_t arg_index = 1;
+    size_t i;
+    FcScopeStatus status;
+
+    if (callee->kind != FC_AST_IDENT) {
+        return FC_SCOPE_OK;
+    }
+    found = fc_scope_lookup(checker->table, checker->source, callee->span);
+    if (found == NULL || found->kind != FC_SYMBOL_FUNCTION || found->signature == NULL) {
+        return FC_SCOPE_OK;
+    }
+    signature = found->signature;
+    for (i = 0; i < signature->child_count; i++) {
+        if (signature->children[i]->kind == FC_AST_PARAM) {
+            params += 1;
+        }
+    }
+    if (params != node->child_count - 1) {
+        set_diagnostic(checker, node->span, MESSAGE_ARGUMENT_COUNT);
+        return FC_SCOPE_ARGUMENT_COUNT;
+    }
+    /* 個数が合っているので、PARAM の順に引数を1つずつ照合する */
+    for (i = 0; i < signature->child_count; i++) {
+        const FcAstNode *param = signature->children[i];
+        const FcAstNode *arg;
+        FcTypeKind declared;
+
+        if (param->kind != FC_AST_PARAM) {
+            continue;
+        }
+        arg = node->children[arg_index];
+        arg_index += 1;
+        declared = param_type(checker, param);
+        if (!is_assignable(declared, infer_expr(checker, arg))) {
+            set_diagnostic(checker, arg->span, MESSAGE_ARGUMENT_TYPE);
+            return FC_SCOPE_TYPE_MISMATCH;
+        }
+        status = check_untyped_range(checker, arg, declared);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "decl_annotation": "VAR_DECLの型注釈（TYPE_REF）を返す。注釈が無ければNULL" },
   "引数": { "node": "VAR_DECLノード。子はIDENT・省略可能なTYPE_REF・式の順" },
   "戻り値": [{ "const FcAstNode *": "型注釈のTYPE_REF。無ければNULL" }]
@@ -764,6 +1052,14 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
     case FC_AST_QUALIFIED:
     case FC_AST_MODULE_PATH:
         return FC_SCOPE_OK;
+    case FC_AST_CALL:
+        for (i = 0; i < node->child_count; i++) {
+            status = resolve_expr(checker, node->children[i]);
+            if (status != FC_SCOPE_OK) {
+                return status;
+            }
+        }
+        return check_call(checker, node);
     case FC_AST_BINARY:
         for (i = 0; i < node->child_count; i++) {
             status = resolve_expr(checker, node->children[i]);
@@ -937,6 +1233,14 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
     case FC_AST_ASSIGN:
         return resolve_assign(checker, node);
     case FC_AST_RETURN:
+        /* 値の式の名前を先に解決し、そのあとで戻り値型と照合する */
+        if (node->child_count != 0) {
+            status = resolve_expr(checker, node->children[0]);
+            if (status != FC_SCOPE_OK) {
+                return status;
+            }
+        }
+        return check_return(checker, node);
     case FC_AST_EXPR_STMT:
         if (node->child_count == 0) {
             return FC_SCOPE_OK;
@@ -1017,7 +1321,8 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
   "責務": { "check_function": "関数またはメソッドの引数と本体を、同じスコープとして検査する" },
   "処理": [
     "関数用のスコープを開く",
-    "PARAMの名前を PARAM として登録する",
+    "検査中の関数として記録する（return の照合に使う）",
+    "PARAMは、型に void がないかを調べてから、注釈の型を持つ名前として登録する",
     "本体のBLOCKの文を、同じスコープのまま検査する",
     "スコープを閉じる"
   ],
@@ -1039,6 +1344,7 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
         return status;
     }
     checker->in_method = in_method;
+    checker->function = node;
     if (in_method) {
         /* メソッドの先頭の子は受け手の型。`this` の解決先になる */
         checker->receiver = node->children[0]->span;
@@ -1047,7 +1353,10 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
         const FcAstNode *child = node->children[i];
 
         if (child->kind == FC_AST_PARAM) {
-            status = declare_name(checker, child->children[0], FC_SYMBOL_PARAM);
+            status = check_param_type(checker, child);
+            if (status == FC_SCOPE_OK) {
+                status = declare_param(checker, child);
+            }
         } else if (child->kind == FC_AST_BLOCK) {
             status = resolve_block_body(checker, child);
         } else {
@@ -1059,6 +1368,7 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
         }
     }
     checker->in_method = 0;
+    checker->function = NULL;
     fc_scope_leave(checker->table);
     return FC_SCOPE_OK;
 }
@@ -1068,6 +1378,7 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
   "責務": { "declare_top_level": "トップレベルの宣言名を外側スコープに登録する" },
   "処理": [
     "fn・struct・enum・const・var の名前を登録する",
+    "関数は登録した宣言に署名（FUNCTIONノード）を結びつけ、呼び出しの検査に使う",
     "メソッド・import は登録しない"
   ],
   "引数": {
@@ -1079,9 +1390,20 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
 */
 static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
 {
+    FcScopeStatus status;
+    FcSymbol *symbol;
+
     switch (node->kind) {
     case FC_AST_FUNCTION:
-        return declare_name(checker, node->children[0], FC_SYMBOL_FUNCTION);
+        status = declare_name(checker, node->children[0], FC_SYMBOL_FUNCTION);
+        if (status == FC_SCOPE_OK) {
+            /* 登録したばかりの宣言は最も内側にあるので、find_symbol はそれを返す */
+            symbol = find_symbol(checker->table, checker->source, node->children[0]->span);
+            if (symbol != NULL) {
+                symbol->signature = node;
+            }
+        }
+        return status;
     case FC_AST_STRUCT:
     case FC_AST_ENUM:
         return declare_name(checker, node->children[0], FC_SYMBOL_TYPE);
@@ -1098,6 +1420,7 @@ static FcScopeStatus declare_top_level(Checker *checker, const FcAstNode *node)
 {
   "責務": { "check_top_level": "トップレベルの宣言の中身を検査する" },
   "処理": [
+    "FUNCTIONは、main の形を検査してから本体を検査する",
     "FUNCTION・METHODは本体を検査する",
     "STRUCTはfieldの既定値の式を、ENUMは値の式を検査する",
     "VAR_DECLは初期化式を検査し、注釈と初期化式の型を照合する（名前は登録済み）"
@@ -1116,6 +1439,10 @@ static FcScopeStatus check_top_level(Checker *checker, const FcAstNode *node)
 
     switch (node->kind) {
     case FC_AST_FUNCTION:
+        status = check_main_signature(checker, node);
+        if (status != FC_SCOPE_OK) {
+            return status;
+        }
         return check_function(checker, node, 0);
     case FC_AST_METHOD:
         return check_function(checker, node, 1);
@@ -1246,6 +1573,7 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     table->symbols[table->symbol_count].kind = kind;
     table->symbols[table->symbol_count].is_const = 0;
     table->symbols[table->symbol_count].type = FC_TYPE_NONE;
+    table->symbols[table->symbol_count].signature = NULL;
     table->symbol_count += 1;
     return FC_SCOPE_OK;
 }
@@ -1296,6 +1624,7 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
     checker.in_method = 0;
     checker.receiver.start.offset = 0;
     checker.receiver.end.offset = 0;
+    checker.function = NULL;
     checker.table = fc_scope_table_new();
     if (checker.table == NULL) {
         return FC_SCOPE_OUT_OF_MEMORY;

@@ -329,6 +329,69 @@ static int test_const_range(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_signature": "関数の引数・戻り値・main の形・呼び出しの引数の検査を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_signature(void)
+{
+    /* 戻り値の省略と -> void、() と (void) は同じ。main の有効な2つの形は通る */
+    CHECK(expect_ok("fn f() { } fn g(void) -> void { } fn h(void) { f(); g(); }") == 0);
+    CHECK(expect_ok("fn main(void) { }") == 0);
+    CHECK(expect_ok("fn main() -> void { }") == 0);
+    CHECK(expect_ok("fn main(void) -> int { return 0; }") == 0);
+    CHECK(expect_ok("fn main(void) -> int { var x: int = 1; return x; }") == 0);
+
+    /* 引数と戻り値の型が合えば通る。整数リテラルは宣言の型の範囲で受け入れる。未確定の型は照合しない */
+    CHECK(expect_ok("fn add(a: int, b: byte) -> int { return a; } fn use(void) { add(1, 2); }") == 0);
+    CHECK(expect_ok("fn f(a: int) -> byte { return 255; }") == 0);
+    CHECK(expect_ok("fn f(a: Point) -> Point { return a; }") == 0);
+    CHECK(expect_ok("fn f(a: int) -> int { return f(a); }") == 0);
+    CHECK(expect_ok("fn f(void) -> int { var a: int = 1; return a + 1; }") == 0);
+    CHECK(expect_ok("fn f(void) { return; }") == 0);
+    CHECK(expect_ok("fn f(a: int) { } fn g(void) { var x = 1; x.f(1, 2); }") == 0);
+
+    /* void は引数の型に書けない。型の位置で拒否する */
+    CHECK(expect_error("fn f(a: void) { }", FC_SCOPE_INVALID_SIGNATURE,
+        "void は引数の型に使えません", 1, 9) == 0);
+    /* main は引数を取れない。最初の引数の位置で拒否する */
+    CHECK(expect_error("fn main(a: int) { }", FC_SCOPE_INVALID_SIGNATURE,
+        "main は fn main(void) か fn main(void) -> int の形にしてください", 1, 9) == 0);
+    /* main の戻り値型は int と void だけ。型名の位置で拒否する */
+    CHECK(expect_error("fn main(void) -> byte { return 0; }", FC_SCOPE_INVALID_SIGNATURE,
+        "main は fn main(void) か fn main(void) -> int の形にしてください", 1, 18) == 0);
+
+    /* void の関数は値を返せない。式の位置で拒否する */
+    CHECK(expect_error("fn f(void) { return 1; }", FC_SCOPE_RETURN_MISMATCH,
+        "戻り値のない関数は値を返せません", 1, 21) == 0);
+    /* 値のある関数は値を省けない。return の位置で拒否する */
+    CHECK(expect_error("fn f(void) -> int { return; }", FC_SCOPE_RETURN_MISMATCH,
+        "戻り値のある関数は値を返してください", 1, 21) == 0);
+    /* 戻り値の型が違えば、式の位置で拒否する */
+    CHECK(expect_error("fn f(a: byte) -> int { return a; }", FC_SCOPE_TYPE_MISMATCH,
+        "戻り値の型が関数の戻り値型と一致しません", 1, 31) == 0);
+    CHECK(expect_error("fn f(void) -> bool { return 1; }", FC_SCOPE_TYPE_MISMATCH,
+        "戻り値の型が関数の戻り値型と一致しません", 1, 29) == 0);
+    /* 戻り値のリテラルは戻り値型の範囲で検査する */
+    CHECK(expect_error("fn f(void) -> byte { return 256; }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 29) == 0);
+
+    /* 引数の個数が宣言と違えば、呼び出しの位置で拒否する。(void) は0個 */
+    CHECK(expect_error("fn f(a: int) { } fn g(void) { f(); }", FC_SCOPE_ARGUMENT_COUNT,
+        "引数の個数が関数の引数の個数と一致しません", 1, 31) == 0);
+    CHECK(expect_error("fn f(void) { } fn g(void) { f(1); }", FC_SCOPE_ARGUMENT_COUNT,
+        "引数の個数が関数の引数の個数と一致しません", 1, 29) == 0);
+    /* 引数の型が違えば、引数の式の位置で拒否する */
+    CHECK(expect_error("fn f(a: int) { } fn g(void) { var b: byte = 1; f(b); }", FC_SCOPE_TYPE_MISMATCH,
+        "引数の型が宣言の型と一致しません", 1, 50) == 0);
+    /* 引数のリテラルは宣言の型の範囲で検査する */
+    CHECK(expect_error("fn f(a: byte) { } fn g(void) { f(256); }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 34) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_scope_accepts() != 0) {
@@ -353,6 +416,9 @@ int main(void)
         return 1;
     }
     if (test_const_range() != 0) {
+        return 1;
+    }
+    if (test_signature() != 0) {
         return 1;
     }
     printf("test_scope: ok\n");
