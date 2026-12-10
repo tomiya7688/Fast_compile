@@ -276,3 +276,327 @@ FcTypeStatus fc_check_var_literals(const FcSource *source, const FcAstNode *node
     }
     return FC_TYPE_OK;
 }
+
+/* 定数式の値。符号と絶対値で表す。絶対値は uint64 に収まる範囲だけを持つ */
+typedef struct {
+    int negative;
+    uint64_t magnitude;
+} ConstValue;
+
+/* 定数式の1回の演算の結果。未決定は除数が定数の0の除算と剰余 */
+typedef enum {
+    CONST_OK = 0,
+    CONST_OVERFLOW,
+    CONST_UNDEFINED
+} ConstOp;
+
+/* 定数式の結果が範囲外の時の説明文 */
+#define MESSAGE_CONST_RESULT "定数式の結果が型の範囲外です"
+
+/*
+{
+  "責務": { "operator_symbol": "1文字の演算子ノードの文字を返す" },
+  "処理": ["OPERATORで範囲が1byteなら、その文字を返す", "それ以外は0を返す"],
+  "引数": { "source": "ソース", "node": "調べるノード" },
+  "戻り値": [{ "int": "演算子の文字。演算子でなければ0" }]
+}
+*/
+static int operator_symbol(const FcSource *source, const FcAstNode *node)
+{
+    size_t start = node->span.start.offset;
+
+    if (node->kind != FC_AST_OPERATOR || node->span.end.offset != start + 1) {
+        return 0;
+    }
+    return source->data[start];
+}
+
+/*
+{
+  "責務": { "parse_magnitude": "検査済みの整数リテラルの絶対値を求める" },
+  "処理": ["数字を左から10倍して足す", "呼び出し側が fc_check_int_literal で uint64 に収まると検査済みであること"],
+  "引数": { "source": "ソース", "literal": "数字列の範囲" },
+  "戻り値": [{ "uint64_t": "リテラルの絶対値" }]
+}
+*/
+static uint64_t parse_magnitude(const FcSource *source, FcSpan literal)
+{
+    uint64_t magnitude = 0;
+    size_t i;
+
+    for (i = literal.start.offset; i < literal.end.offset; i++) {
+        magnitude = magnitude * 10 + (uint64_t)(source->data[i] - '0');
+    }
+    return magnitude;
+}
+
+/*
+{
+  "責務": { "value_in_range": "定数の値が整数型の範囲に収まるかを調べる" },
+  "処理": [
+    "符号付きは、負なら絶対値が 2^(bits-1) まで、正なら 2^(bits-1)-1 まで収まるとする",
+    "符号無しは、負なら範囲外、正なら最大値まで収まるとする"
+  ],
+  "引数": { "value": "調べる値", "target": "整数型" },
+  "戻り値": [{ "int": "収まれば1、収まらなければ0。整数型でなければ0" }]
+}
+*/
+static int value_in_range(ConstValue value, FcTypeKind target)
+{
+    int bits = fc_type_bits(target);
+    uint64_t limit;
+
+    if (bits == 0) {
+        return 0;
+    }
+    if (fc_type_is_signed(target)) {
+        limit = (uint64_t)1 << (bits - 1);
+        if (!value.negative) {
+            limit -= 1;
+        }
+        return value.magnitude <= limit;
+    }
+    if (value.negative) {
+        return 0;
+    }
+    limit = bits == 64 ? UINT64_MAX : ((uint64_t)1 << bits) - 1;
+    return value.magnitude <= limit;
+}
+
+/*
+{
+  "責務": { "const_add": "2つの定数の和を求める" },
+  "処理": [
+    "符号が同じなら絶対値を足す。uint64 を超えたら溢れとする",
+    "符号が違えば絶対値の大きい方から小さい方を引き、符号は大きい方に従う",
+    "結果が0なら符号は正とする"
+  ],
+  "引数": { "left": "左の値", "right": "右の値", "out": "結果の書き込み先" },
+  "戻り値": [{ "ConstOp": "成功は CONST_OK、絶対値が uint64 を超えたら CONST_OVERFLOW" }],
+  "副作用": { "out": "成功時に結果を書く" }
+}
+*/
+static ConstOp const_add(ConstValue left, ConstValue right, ConstValue *out)
+{
+    uint64_t sum;
+
+    if (left.negative == right.negative) {
+        sum = left.magnitude + right.magnitude;
+        if (sum < left.magnitude) {
+            return CONST_OVERFLOW;
+        }
+        out->magnitude = sum;
+        out->negative = left.negative;
+    } else {
+        if (left.magnitude >= right.magnitude) {
+            out->magnitude = left.magnitude - right.magnitude;
+            out->negative = left.negative;
+        } else {
+            out->magnitude = right.magnitude - left.magnitude;
+            out->negative = right.negative;
+        }
+    }
+    if (out->magnitude == 0) {
+        out->negative = 0;
+    }
+    return CONST_OK;
+}
+
+/*
+{
+  "責務": { "const_apply": "定数どうしの1つの算術演算を行う" },
+  "処理": [
+    "+ は和、- は右を符号反転した和とする",
+    "* は絶対値の積とし、uint64 を超えたら溢れとする。符号は両方が異なれば負",
+    "/ と % は除数が0なら未決定。/ は0方向への切り捨て、% は被除数の符号を持つ",
+    "上記以外の演算子は未決定とする"
+  ],
+  "引数": {
+    "symbol": "演算子の文字",
+    "left": "左の値",
+    "right": "右の値",
+    "out": "結果の書き込み先"
+  },
+  "戻り値": [{ "ConstOp": "成功は CONST_OK、溢れは CONST_OVERFLOW、未決定は CONST_UNDEFINED" }],
+  "副作用": { "out": "成功時に結果を書く" }
+}
+*/
+static ConstOp const_apply(int symbol, ConstValue left, ConstValue right, ConstValue *out)
+{
+    switch (symbol) {
+    case '+':
+        return const_add(left, right, out);
+    case '-':
+        if (right.magnitude != 0) {
+            right.negative = !right.negative;
+        }
+        return const_add(left, right, out);
+    case '*':
+        if (left.magnitude != 0 && right.magnitude > UINT64_MAX / left.magnitude) {
+            return CONST_OVERFLOW;
+        }
+        out->magnitude = left.magnitude * right.magnitude;
+        out->negative = out->magnitude != 0 && left.negative != right.negative;
+        return CONST_OK;
+    case '/':
+        if (right.magnitude == 0) {
+            return CONST_UNDEFINED;
+        }
+        out->magnitude = left.magnitude / right.magnitude;
+        out->negative = out->magnitude != 0 && left.negative != right.negative;
+        return CONST_OK;
+    case '%':
+        if (right.magnitude == 0) {
+            return CONST_UNDEFINED;
+        }
+        out->magnitude = left.magnitude % right.magnitude;
+        out->negative = out->magnitude != 0 && left.negative;
+        return CONST_OK;
+    default:
+        return CONST_UNDEFINED;
+    }
+}
+
+/*
+{
+  "責務": { "eval_const": "式が定数なら値を求め、宣言型の範囲に収まるかを検査する" },
+  "処理": [
+    "整数リテラルは fc_check_int_literal で検査し、値にする",
+    "単項マイナスは、子が整数リテラルなら負の範囲まで許して検査する。それ以外は子を評価して符号を反転する",
+    "算術の二項演算は、両辺が定数なら演算し、結果と途中の結果を宣言型の範囲で検査する",
+    "名前・比較など定数でない式は、*is_constant を0にして成功とする",
+    "未決定の演算は定数と扱わず、*is_constant を0にする"
+  ],
+  "引数": {
+    "source": "ソース",
+    "node": "評価する式のノード",
+    "target": "式の型",
+    "value": "定数の値の書き込み先（定数の時だけ有効）",
+    "is_constant": "定数なら1、そうでなければ0を書く",
+    "diagnostic": "失敗時に位置と文言を書く"
+  },
+  "戻り値": [{ "FcTypeStatus": "成功は FC_TYPE_OK、範囲外は FC_TYPE_OUT_OF_RANGE、数値型でない宣言の整数リテラルは FC_TYPE_NOT_INTEGER" }],
+  "副作用": { "diagnostic": "失敗時に文言と位置を書く。定数式の結果の範囲外は式の先頭の位置を指す" }
+}
+*/
+static FcTypeStatus eval_const(const FcSource *source, const FcAstNode *node, FcTypeKind target, ConstValue *value,
+    int *is_constant, FcDiagnostic *diagnostic)
+{
+    ConstValue left;
+    ConstValue right;
+    ConstValue result;
+    int left_constant = 0;
+    int right_constant = 0;
+    FcTypeStatus status;
+    int symbol;
+
+    *is_constant = 0;
+    switch (node->kind) {
+    case FC_AST_INT:
+        status = fc_check_int_literal(source, node->span, 0, target, diagnostic);
+        if (status != FC_TYPE_OK) {
+            return status;
+        }
+        value->negative = 0;
+        value->magnitude = parse_magnitude(source, node->span);
+        *is_constant = 1;
+        return FC_TYPE_OK;
+    case FC_AST_UNARY:
+        if (node->child_count != 2 || operator_symbol(source, node->children[0]) != '-') {
+            return FC_TYPE_OK;
+        }
+        /* 整数リテラルの前の単項マイナスは、負の範囲（-2^(bits-1)）まで許す */
+        if (node->children[1]->kind == FC_AST_INT) {
+            status = fc_check_int_literal(source, node->children[1]->span, 1, target, diagnostic);
+            if (status != FC_TYPE_OK) {
+                return status;
+            }
+            value->magnitude = parse_magnitude(source, node->children[1]->span);
+            value->negative = value->magnitude != 0;
+            *is_constant = 1;
+            return FC_TYPE_OK;
+        }
+        status = eval_const(source, node->children[1], target, value, is_constant, diagnostic);
+        if (status != FC_TYPE_OK || !*is_constant) {
+            return status;
+        }
+        if (value->magnitude != 0) {
+            value->negative = !value->negative;
+        }
+        if (!value_in_range(*value, target)) {
+            set_type_diagnostic(diagnostic, node->span, MESSAGE_CONST_RESULT);
+            *is_constant = 0;
+            return FC_TYPE_OUT_OF_RANGE;
+        }
+        return FC_TYPE_OK;
+    case FC_AST_BINARY:
+        if (node->child_count != 3 || node->children[1]->kind != FC_AST_OPERATOR) {
+            return FC_TYPE_OK;
+        }
+        symbol = operator_symbol(source, node->children[1]);
+        if (symbol == 0 || strchr("+-*/%", symbol) == NULL) {
+            return FC_TYPE_OK;
+        }
+        status = eval_const(source, node->children[0], target, &left, &left_constant, diagnostic);
+        if (status != FC_TYPE_OK || !left_constant) {
+            return status;
+        }
+        status = eval_const(source, node->children[2], target, &right, &right_constant, diagnostic);
+        if (status != FC_TYPE_OK || !right_constant) {
+            return status;
+        }
+        switch (const_apply(symbol, left, right, &result)) {
+        case CONST_UNDEFINED:
+            /* 除数が定数の0は未決定。定数と扱わず、範囲も検査しない */
+            return FC_TYPE_OK;
+        case CONST_OVERFLOW:
+            set_type_diagnostic(diagnostic, node->span, MESSAGE_CONST_RESULT);
+            return FC_TYPE_OUT_OF_RANGE;
+        case CONST_OK:
+            break;
+        }
+        if (!value_in_range(result, target)) {
+            set_type_diagnostic(diagnostic, node->span, MESSAGE_CONST_RESULT);
+            return FC_TYPE_OUT_OF_RANGE;
+        }
+        *value = result;
+        *is_constant = 1;
+        return FC_TYPE_OK;
+    default:
+        return FC_TYPE_OK;
+    }
+}
+
+/*
+{
+  "責務": { "fc_check_const_expr": "整数リテラルだけでできた定数式を宣言型で評価し、型の範囲に収まるかを検査する" },
+  "処理": [
+    "宣言型が小数型なら範囲検査せず成功とする",
+    "eval_const で評価する。定数でない式は成功とする"
+  ],
+  "引数": {
+    "source": "ソース",
+    "expr": "検査する式のノード",
+    "target": "式の型（宣言の型・代入先の型・既定の int）",
+    "diagnostic": "失敗時に位置と文言を書く"
+  },
+  "戻り値": [{ "FcTypeStatus": "範囲内・定数でない式・未決定の除算は FC_TYPE_OK。範囲外は FC_TYPE_OUT_OF_RANGE、数値型でない宣言の整数リテラルは FC_TYPE_NOT_INTEGER、引数不正は FC_TYPE_INVALID_ARGUMENT" }],
+  "副作用": { "diagnostic": "失敗時に文言と位置を書く" },
+  "補足": ["途中の結果が範囲外なら、最終値が範囲内でも拒否する（型の演算として溢れるため）"]
+}
+*/
+FcTypeStatus fc_check_const_expr(const FcSource *source, const FcAstNode *expr, FcTypeKind target,
+    FcDiagnostic *diagnostic)
+{
+    ConstValue value;
+    int is_constant = 0;
+
+    if (source == NULL || expr == NULL) {
+        return FC_TYPE_INVALID_ARGUMENT;
+    }
+    /* 小数型の宣言は、リテラルをその型として解釈し範囲検査は行わない */
+    if (target == FC_TYPE_FLOAT || target == FC_TYPE_DOUBLE) {
+        return FC_TYPE_OK;
+    }
+    return eval_const(source, expr, target, &value, &is_constant, diagnostic);
+}

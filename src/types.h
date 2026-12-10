@@ -143,4 +143,28 @@ FcTypeStatus fc_check_int_literal(const FcSource *source, FcSpan literal, int ne
 */
 FcTypeStatus fc_check_var_literals(const FcSource *source, const FcAstNode *node, FcDiagnostic *diagnostic);
 
+/*
+{
+  "責務": { "fc_check_const_expr": "整数リテラルだけでできた定数式を宣言型で評価し、型の範囲に収まるかを検査する" },
+  "処理": [
+    "宣言型が小数型なら範囲検査せず成功とする",
+    "整数リテラルは fc_check_int_literal で検査し、単項マイナスの付いたものは負の範囲まで許す",
+    "+ - * / % の結果は符号と絶対値で求め、途中の結果も宣言型の範囲に収まるかを検査する",
+    "除数が定数の0の除算と剰余は未決定として、定数と扱わず検査しない",
+    "名前・比較などを含む式は定数でないので検査しない"
+  ],
+  "引数": {
+    "source": "ソース",
+    "expr": "検査する式のノード",
+    "target": "式の型（宣言の型・代入先の型・既定の int）",
+    "diagnostic": "失敗時に位置と文言を書く"
+  },
+  "戻り値": [{ "FcTypeStatus": "範囲内・定数でない式・未決定の除算は FC_TYPE_OK。整数リテラルの範囲外は FC_TYPE_OUT_OF_RANGE、定数式の結果の範囲外も FC_TYPE_OUT_OF_RANGE、数値型でないのに整数リテラルを含むと FC_TYPE_NOT_INTEGER、引数不正は FC_TYPE_INVALID_ARGUMENT" }],
+  "副作用": { "diagnostic": "失敗時に文言と位置を書く。範囲外の結果は式の先頭の位置を指す" },
+  "補足": ["途中の結果が範囲外なら、最終値が範囲内でも拒否する（型の演算として溢れるため）"]
+}
+*/
+FcTypeStatus fc_check_const_expr(const FcSource *source, const FcAstNode *expr, FcTypeKind target,
+    FcDiagnostic *diagnostic);
+
 #endif

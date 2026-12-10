@@ -259,6 +259,76 @@ static int test_scope_table(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_operator_types": "算術と比較の両辺の型が一致する時は通り、異なる型や暗黙変換は演算子の位置で拒否することを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_operator_types(void)
+{
+    /* 同じ型どうしの演算と、整数リテラルの相手の型への解釈は通る */
+    CHECK(expect_ok("fn f(void) { var a: int = 1; var b: int = a + 2; var c = a * a; }") == 0);
+    CHECK(expect_ok("fn f(void) { var b: byte = 1; var c: byte = b + 1; }") == 0);
+    CHECK(expect_ok("fn f(void) { var a: int = 1; var t = a == 1; var u = a < 2; }") == 0);
+    CHECK(expect_ok("fn f(void) { var a: float = 1; var b: float = a + 1; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x: byte = 1; x = x + 255; }") == 0);
+
+    /* 異なる整数型どうしの算術は、演算子の位置で拒否する */
+    CHECK(expect_error("fn f(void) { var a: int = 1; var b: byte = 2; var c = a + b; }", FC_SCOPE_TYPE_MISMATCH,
+        "演算子の両辺の型が一致しません", 1, 57) == 0);
+    /* 比較も同じ。代入の中の式でも同じ位置で拒否する */
+    CHECK(expect_error("fn f(void) { var a: int = 1; var b: byte = 2; var c = a == b; }", FC_SCOPE_TYPE_MISMATCH,
+        "演算子の両辺の型が一致しません", 1, 57) == 0);
+    CHECK(expect_error("fn f(void) { var a: int = 1; var b: byte = 2; var c = a < b; }", FC_SCOPE_TYPE_MISMATCH,
+        "演算子の両辺の型が一致しません", 1, 57) == 0);
+    CHECK(expect_error("fn f(void) { var a: int = 1; var b: byte = 2; a = a + b; }", FC_SCOPE_TYPE_MISMATCH,
+        "演算子の両辺の型が一致しません", 1, 53) == 0);
+    /* 整数と小数の混在も暗黙変換せず拒否する */
+    CHECK(expect_error("fn f(void) { var a: int = 1; var f: float = 1; var c = a * f; }", FC_SCOPE_TYPE_MISMATCH,
+        "演算子の両辺の型が一致しません", 1, 58) == 0);
+    /* 整数リテラルが相手の型に収まらなければ、リテラルの位置で範囲外を拒否する */
+    CHECK(expect_error("fn f(void) { var b: byte = 1; var c = b + 256; }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 43) == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_const_range": "定数式の結果が宣言・代入先の型の範囲内なら通り、範囲外なら拒否することを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_const_range(void)
+{
+    /* 境界値は通る。注釈がなければ int */
+    CHECK(expect_ok("fn f(void) { var x: int = 2147483647; var y: int = -2147483648; var z = 2147483647 - 1 + 1; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x: byte = 200 + 55; var y: sbyte = -128; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x: ulong = 18446744073709551615; var y = 2147483647; }") == 0);
+    CHECK(expect_ok("fn f(void) { var x = 1 / 0; }") == 0);
+
+    /* 定数式の結果が範囲外なら、式の先頭の位置で拒否する */
+    CHECK(expect_error("fn f(void) { var x: byte = 200 + 56; }", FC_SCOPE_OUT_OF_RANGE,
+        "定数式の結果が型の範囲外です", 1, 28) == 0);
+    CHECK(expect_error("fn f(void) { var x: int = 2147483647 + 1; }", FC_SCOPE_OUT_OF_RANGE,
+        "定数式の結果が型の範囲外です", 1, 27) == 0);
+    CHECK(expect_error("fn f(void) { var x: int = -2147483649; }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 28) == 0);
+    CHECK(expect_error("fn f(void) { const c = 2147483647 + 1; }", FC_SCOPE_OUT_OF_RANGE,
+        "定数式の結果が型の範囲外です", 1, 24) == 0);
+    CHECK(expect_error("fn f(void) { var x = 2147483648; }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 22) == 0);
+    CHECK(expect_error("const K = 2147483647 + 1;", FC_SCOPE_OUT_OF_RANGE,
+        "定数式の結果が型の範囲外です", 1, 11) == 0);
+
+    /* 代入の定数式も代入先の型で検査する。リテラル単独の範囲外も同じ */
+    CHECK(expect_error("fn f(void) { var n: int = 1; n = 2147483647 + 1; }", FC_SCOPE_OUT_OF_RANGE,
+        "定数式の結果が型の範囲外です", 1, 34) == 0);
+    CHECK(expect_error("fn f(void) { var x: byte = 1; x = 256; }", FC_SCOPE_OUT_OF_RANGE,
+        "リテラルが型の範囲外です", 1, 35) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_scope_accepts() != 0) {
@@ -277,6 +347,12 @@ int main(void)
         return 1;
     }
     if (test_const_and_var() != 0) {
+        return 1;
+    }
+    if (test_operator_types() != 0) {
+        return 1;
+    }
+    if (test_const_range() != 0) {
         return 1;
     }
     printf("test_scope: ok\n");

@@ -327,6 +327,138 @@ static int test_var_literal_declarations(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "check_const": "式を変数の初期値に入れて解析し、fc_check_const_expr を宣言の型で呼ぶ" },
+  "引数": {
+    "expr_text": "定数式の文字列",
+    "target": "宣言の型",
+    "status": "検査結果の出力先",
+    "diagnostic": "失敗時の診断の出力先"
+  },
+  "戻り値": [{ "int": "解析できれば0、解析に失敗すれば-1" }],
+  "補足": ["初期値は `fn f(void) { var x = 式; }` の形で解析する。式の列は宣言の21文字目から始まる"]
+}
+*/
+static int check_const(const char *expr_text, FcTypeKind target, FcTypeStatus *status, FcDiagnostic *diagnostic)
+{
+    char text[256];
+    FcSource source;
+    FcDiagnostic parse_diagnostic;
+    FcAstNode *program;
+    const FcAstNode *function;
+    const FcAstNode *decl;
+
+    snprintf(text, sizeof(text), "fn f(void) { var x = %s; }", expr_text);
+    source.data = (unsigned char *)text;
+    source.length = strlen(text);
+    program = fc_parse(&source, &parse_diagnostic);
+    if (program == NULL) {
+        fprintf(stderr, "test_types: \"%s\" failed to parse: %s\n", text, parse_diagnostic.message);
+        return -1;
+    }
+    /* PROGRAM -> FUNCTION -> BLOCK -> VAR_DECL の順に下る。初期値は最後の子 */
+    function = program->children[0];
+    decl = function->children[function->child_count - 1]->children[0];
+    *status = fc_check_const_expr(&source, decl->children[decl->child_count - 1], target, diagnostic);
+    fc_ast_free(program);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_const_expr_boundaries": "定数式の範囲内の境界値は通り、範囲外の結果は拒否されることを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_const_expr_boundaries(void)
+{
+    FcTypeStatus status;
+    FcDiagnostic diagnostic;
+
+    /* 各型の最大値と最小値は通る */
+    CHECK(check_const("2147483647", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("-2147483648", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("-2147483647 - 1", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("200 + 55", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("127 + 0", FC_TYPE_SBYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("-128 / 1", FC_TYPE_SBYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("18446744073709551615 + 0", FC_TYPE_ULONG, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("4294967295 * 4294967297", FC_TYPE_ULONG, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("-9223372036854775808", FC_TYPE_LONG, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+
+    /* 途中の結果が範囲外なら、最終値が範囲内でも拒否する */
+    CHECK(check_const("2147483647 + 1 - 1", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("2147483647 - 1 + 1", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+
+    /* 結果の範囲外。位置は式の先頭で、説明は定数式の文言 */
+    CHECK(check_const("200 + 56", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(diagnostic.span.start.column == 22);
+    CHECK(strcmp(diagnostic.message, "定数式の結果が型の範囲外です") == 0);
+    CHECK(check_const("2147483647 + 1", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("-2147483648 - 1", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("0 - 1", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("-128 * -1", FC_TYPE_SBYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("-128 / -1", FC_TYPE_SBYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("18446744073709551615 + 1", FC_TYPE_ULONG, &status, &diagnostic) == 0
+        && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("4294967296 * 4294967296", FC_TYPE_ULONG, &status, &diagnostic) == 0
+        && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(check_const("9223372036854775807 + 1", FC_TYPE_LONG, &status, &diagnostic) == 0
+        && status == FC_TYPE_OUT_OF_RANGE);
+
+    /* 整数リテラルが型の範囲外なら、リテラルの位置を指す */
+    CHECK(check_const("1 + 256", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+    CHECK(diagnostic.span.start.column == 26);
+    CHECK(strcmp(diagnostic.message, "リテラルが型の範囲外です") == 0);
+    CHECK(check_const("2147483648", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OUT_OF_RANGE);
+
+    /* 小数型の宣言は範囲を検査しない */
+    CHECK(check_const("2147483647 + 1", FC_TYPE_FLOAT, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("2147483647 + 1", FC_TYPE_DOUBLE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+
+    /* 数値型でない宣言に整数リテラルは置けない */
+    CHECK(check_const("1", FC_TYPE_BOOL, &status, &diagnostic) == 0 && status == FC_TYPE_NOT_INTEGER);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_const_expr_undecided": "定数でない式と、未決定の0除算は範囲検査の対象にしないことを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_const_expr_undecided(void)
+{
+    FcTypeStatus status;
+    FcDiagnostic diagnostic;
+
+    /* 名前や比較を含む式は定数ではないので、ここでは検査しない（名前検査の役目） */
+    CHECK(check_const("y + 300", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("1 < 2", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+
+    /* 除数が定数の0の除算と剰余は未決定。定数として評価せず、範囲も拒否しない */
+    CHECK(check_const("1 / 0", FC_TYPE_INT, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    CHECK(check_const("5 % 0", FC_TYPE_BYTE, &status, &diagnostic) == 0 && status == FC_TYPE_OK);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_const_expr_invalid_arguments": "定数式の検査に不正な引数を渡すと、引数不正を返すことを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_const_expr_invalid_arguments(void)
+{
+    FcSource source = {(unsigned char *)"1", 1};
+    FcDiagnostic diagnostic;
+
+    CHECK(fc_check_const_expr(NULL, NULL, FC_TYPE_INT, &diagnostic) == FC_TYPE_INVALID_ARGUMENT);
+    CHECK(fc_check_const_expr(&source, NULL, FC_TYPE_INT, &diagnostic) == FC_TYPE_INVALID_ARGUMENT);
+    return 0;
+}
+
 int main(void)
 {
     if (test_type_names() != 0) {
@@ -351,6 +483,15 @@ int main(void)
         return 1;
     }
     if (test_var_literal_declarations() != 0) {
+        return 1;
+    }
+    if (test_const_expr_boundaries() != 0) {
+        return 1;
+    }
+    if (test_const_expr_undecided() != 0) {
+        return 1;
+    }
+    if (test_const_expr_invalid_arguments() != 0) {
         return 1;
     }
     puts("test_types: OK");

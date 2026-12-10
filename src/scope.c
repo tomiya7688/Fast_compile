@@ -160,6 +160,8 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 #define MESSAGE_ASSIGN_TYPE "代入する値の型が変数の型と一致しません"
 /* 注釈の型と初期化式の型が合わない時の説明文 */
 #define MESSAGE_DECL_TYPE "宣言の型と初期化式の型が一致しません"
+/* 二項演算の両辺の型が合わない時の説明文。位置は演算子 */
+#define MESSAGE_OPERAND_TYPE "演算子の両辺の型が一致しません"
 
 /*
 {
@@ -260,13 +262,26 @@ static int is_arithmetic_operator(const FcSource *source, const FcAstNode *node)
 
 /*
 {
+  "責務": { "is_numeric_type": "数値型（整数・float・double）かを調べる" },
+  "引数": { "kind": "型" },
+  "戻り値": [{ "int": "数値型なら1、bool・void・未確定などは0" }]
+}
+*/
+static int is_numeric_type(FcTypeKind kind)
+{
+    return fc_type_is_integer(kind) || kind == FC_TYPE_FLOAT || kind == FC_TYPE_DOUBLE;
+}
+
+/*
+{
   "責務": { "infer_expr": "式の型を、式の形と宣言済みの名前の型だけから推論する。決まらなければ未確定にする" },
   "処理": [
     "整数リテラルは untyped な int にする",
     "宣言済みの名前は、その宣言の型を使う（未確定なら未確定）",
     "単項マイナスは整数の被演算子の型をそのまま使う",
-    "算術の二項演算は、両辺が untyped なら untyped、同じ整数型どうしなら、その型にする",
-    "それ以外（呼び出し・メンバー参照・比較・型の異なる混在）は未確定にする"
+    "算術の二項演算は、両辺が untyped なら untyped、同じ数値型どうしなら、その型にする",
+    "数値型と untyped の算術は、数値型の側の型にする（リテラルは相手の型に合わせて解釈する）",
+    "それ以外（呼び出し・メンバー参照・比較・型の異なる混在）は未確定にする。型の異なる混在は check_binary_operands が拒否する"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -320,7 +335,14 @@ static ExprType infer_expr(const Checker *checker, const FcAstNode *node)
         if (left.untyped && right.untyped) {
             return left;
         }
-        if (!left.untyped && !right.untyped && left.type == right.type && fc_type_is_integer(left.type)) {
+        /* 整数リテラルは相手の数値型に合わせて解釈するので、結果は相手の型 */
+        if (left.untyped) {
+            return is_numeric_type(right.type) ? right : unknown;
+        }
+        if (right.untyped) {
+            return is_numeric_type(left.type) ? left : unknown;
+        }
+        if (left.type == right.type && is_numeric_type(left.type)) {
             return left;
         }
         return unknown;
@@ -353,6 +375,124 @@ static int is_assignable(FcTypeKind declared, ExprType value)
         return fc_type_is_integer(declared) || declared == FC_TYPE_FLOAT || declared == FC_TYPE_DOUBLE;
     }
     return value.type == declared;
+}
+
+/*
+{
+  "責務": { "is_checked_operator": "OPERATORノードが型の照合を行う二項演算子（算術と比較）かを調べる" },
+  "処理": ["OPERATORの綴りを、+ - * / % == != < <= > >= と比べる"],
+  "引数": {
+    "source": "ソース",
+    "node": "OPERATORノード"
+  },
+  "戻り値": [{ "int": "照合する演算子なら1、違えば0" }]
+}
+*/
+static int is_checked_operator(const FcSource *source, const FcAstNode *node)
+{
+    static const char *const names[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="};
+    size_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (span_text_equals(source, node->span, names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+{
+  "責務": { "check_untyped_range": "整数リテラルだけの式を、型が決まっている側の型の範囲で検査する" },
+  "処理": [
+    "式が untyped でなければ（型が決まっていれば）成功とする",
+    "目標の型が未確定なら成功とする",
+    "fc_check_const_expr で、リテラルと定数式の結果が型の範囲に収まるかを検査する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "expr": "検査する式のノード",
+    "target": "式を受け入れる型。未確定なら検査しない"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。範囲外は FC_SCOPE_OUT_OF_RANGE、数値型でなければ FC_SCOPE_TYPE_MISMATCH" }],
+  "副作用": { "diagnostic": "範囲外の時に位置と説明を書く（fc_check_const_expr が書く）" },
+  "補足": ["定数式の結果の範囲は、式の先頭の位置で報告する。整数リテラル単独の範囲外はリテラルの位置"]
+}
+*/
+static FcScopeStatus check_untyped_range(Checker *checker, const FcAstNode *expr, FcTypeKind target)
+{
+    FcTypeStatus status;
+
+    if (target == FC_TYPE_NONE || !infer_expr(checker, expr).untyped) {
+        return FC_SCOPE_OK;
+    }
+    status = fc_check_const_expr(checker->source, expr, target, checker->diagnostic);
+    switch (status) {
+    case FC_TYPE_OK:
+        return FC_SCOPE_OK;
+    case FC_TYPE_OUT_OF_RANGE:
+        return FC_SCOPE_OUT_OF_RANGE;
+    case FC_TYPE_NOT_INTEGER:
+        return FC_SCOPE_TYPE_MISMATCH;
+    default:
+        return FC_SCOPE_INVALID_ARGUMENT;
+    }
+}
+
+/*
+{
+  "責務": { "check_binary_operands": "算術と比較の両辺の型が合うかを検査し、整数リテラルの範囲を見る" },
+  "処理": [
+    "演算子が照合の対象でなければ成功とする",
+    "両辺の型を infer_expr で求める。どちらかが未確定なら成功とする",
+    "両辺が整数リテラルだけなら成功とする",
+    "片方が整数リテラルなら、相手の型に合うかを is_assignable で調べ、合えばリテラル側を check_untyped_range で検査する",
+    "両辺が決まった型なら、型の識別子が一致するかを調べる"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "BINARYノード。子は左の式・OPERATOR・右の式の順"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。型が合わなければ FC_SCOPE_TYPE_MISMATCH、整数リテラルが範囲外なら FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "型が合わない時は演算子の位置に、説明文「演算子の両辺の型が一致しません」を書く" },
+  "補足": ["子の式は呼び出し元で検査済みであること（名前の解決の後に呼ぶ）"]
+}
+*/
+static FcScopeStatus check_binary_operands(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *operator_node;
+    ExprType left;
+    ExprType right;
+    FcTypeKind typed;
+    const FcAstNode *literal;
+
+    if (node->child_count != 3 || node->children[1]->kind != FC_AST_OPERATOR) {
+        return FC_SCOPE_OK;
+    }
+    operator_node = node->children[1];
+    if (!is_checked_operator(checker->source, operator_node)) {
+        return FC_SCOPE_OK;
+    }
+    left = infer_expr(checker, node->children[0]);
+    right = infer_expr(checker, node->children[2]);
+    if (left.type == FC_TYPE_NONE || right.type == FC_TYPE_NONE || (left.untyped && right.untyped)) {
+        return FC_SCOPE_OK;
+    }
+    if (left.untyped || right.untyped) {
+        /* 整数リテラルの側は、相手の型に合わせて解釈する。その型に合わなければ拒否する */
+        typed = left.untyped ? right.type : left.type;
+        literal = left.untyped ? node->children[0] : node->children[2];
+        if (!is_assignable(typed, left.untyped ? left : right)) {
+            set_diagnostic(checker, operator_node->span, MESSAGE_OPERAND_TYPE);
+            return FC_SCOPE_TYPE_MISMATCH;
+        }
+        return check_untyped_range(checker, literal, typed);
+    }
+    if (left.type != right.type) {
+        set_diagnostic(checker, operator_node->span, MESSAGE_OPERAND_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
 }
 
 /*
@@ -397,35 +537,34 @@ static FcTypeKind decl_type(const Checker *checker, const FcAstNode *node)
 
 /*
 {
-  "責務": { "check_decl_init": "注釈の型と初期化式の型が合うかを検査する。注釈が無ければ何もしない" },
+  "責務": { "check_decl_init": "注釈の型と初期化式の型が合うかを検査し、整数リテラルだけの初期値の範囲を検査する" },
   "処理": [
-    "注釈が無ければ成功とする",
-    "注釈の型と初期化式の推論の型を is_assignable で照合する",
-    "合わなければ初期化式の位置に説明文を書く"
+    "注釈があれば、その型を宣言の型とし、初期化式の推論の型を is_assignable で照合する。合わなければ初期化式の位置に説明文を書く",
+    "注釈が無ければ宣言の型は既定の int とする",
+    "整数リテラルだけの初期値は、宣言の型の範囲で check_untyped_range により検査する"
   ],
   "引数": {
     "checker": "検査の状態",
     "node": "VAR_DECLノード。初期化式の名前は解決済みであること"
   },
-  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK、型が合わなければFC_SCOPE_TYPE_MISMATCH" }],
-  "副作用": { "diagnostic": "型が合わない時に位置と説明を書く" }
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK、型が合わなければFC_SCOPE_TYPE_MISMATCH、範囲外なら FC_SCOPE_OUT_OF_RANGE" }],
+  "副作用": { "diagnostic": "型が合わない時・範囲外の時に位置と説明を書く" }
 }
 */
 static FcScopeStatus check_decl_init(Checker *checker, const FcAstNode *node)
 {
     const FcAstNode *annotation = decl_annotation(node);
     const FcAstNode *init = node->children[node->child_count - 1];
-    FcTypeKind declared;
+    FcTypeKind declared = fc_literal_default_type(FC_LITERAL_INT);
 
-    if (annotation == NULL) {
-        return FC_SCOPE_OK;
+    if (annotation != NULL) {
+        declared = fc_type_from_name(checker->source, annotation->span);
+        if (!is_assignable(declared, infer_expr(checker, init))) {
+            set_diagnostic(checker, init->span, MESSAGE_DECL_TYPE);
+            return FC_SCOPE_TYPE_MISMATCH;
+        }
     }
-    declared = fc_type_from_name(checker->source, annotation->span);
-    if (!is_assignable(declared, infer_expr(checker, init))) {
-        set_diagnostic(checker, init->span, MESSAGE_DECL_TYPE);
-        return FC_SCOPE_TYPE_MISMATCH;
-    }
-    return FC_SCOPE_OK;
+    return check_untyped_range(checker, init, declared);
 }
 
 /*
@@ -594,11 +733,12 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
 
 /*
 {
-  "責務": { "resolve_expr": "式の中で使われている名前を検査する" },
+  "責務": { "resolve_expr": "式の中で使われている名前を検査する。二項演算は子の検査の後に両辺の型を照合する" },
   "処理": [
     "IDENTは使用として検査する",
     "MEMBERは左の式だけを検査する（右のメンバー名は検査しない）",
     "QUALIFIED・MODULE_PATHは検査しない（別のpackageの名前は後段）",
+    "BINARYは子の式を検査した後、check_binary_operands で両辺の型を照合する",
     "それ以外は子の式を順に検査する"
   ],
   "引数": {
@@ -624,6 +764,14 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
     case FC_AST_QUALIFIED:
     case FC_AST_MODULE_PATH:
         return FC_SCOPE_OK;
+    case FC_AST_BINARY:
+        for (i = 0; i < node->child_count; i++) {
+            status = resolve_expr(checker, node->children[i]);
+            if (status != FC_SCOPE_OK) {
+                return status;
+            }
+        }
+        return check_binary_operands(checker, node);
     default:
         for (i = 0; i < node->child_count; i++) {
             status = resolve_expr(checker, node->children[i]);
@@ -676,7 +824,7 @@ static FcScopeStatus resolve_block_body(Checker *checker, const FcAstNode *block
   "責務": { "resolve_var_decl": "局所の const・var を検査し、初期化式の後に名前を登録する" },
   "処理": [
     "初期化式（最後の子）を、宣言より前の名前で検査する",
-    "注釈と初期化式の型が合うかを検査する",
+    "注釈と初期化式の型が合うか、整数リテラルだけの初期値の範囲を検査する",
     "IDENTを LOCAL として登録し、const の別と宣言の型を記録する"
   ],
   "引数": {
@@ -708,7 +856,7 @@ static FcScopeStatus resolve_var_decl(Checker *checker, const FcAstNode *node)
     "代入先の名前を使用として検査し、参照を記録する",
     "代入先が const なら、代入先の位置で拒否する",
     "値の式の名前を検査する",
-    "代入先の型が決まっていれば、値の推論の型と照合する"
+    "代入先の型が決まっていれば、値の推論の型と照合し、整数リテラルだけの値は代入先の型の範囲で検査する"
   ],
   "引数": {
     "checker": "検査の状態",
@@ -740,6 +888,9 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
     if (symbol != NULL && !is_assignable(symbol->type, infer_expr(checker, value))) {
         set_diagnostic(checker, value->span, MESSAGE_ASSIGN_TYPE);
         return FC_SCOPE_TYPE_MISMATCH;
+    }
+    if (symbol != NULL) {
+        return check_untyped_range(checker, value, symbol->type);
     }
     return FC_SCOPE_OK;
 }

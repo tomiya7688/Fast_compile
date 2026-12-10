@@ -10,7 +10,7 @@
 
 /*
 {
-  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名・const への再代入・型の不一致を区別する" }
+  "責務": { "FcScopeStatus": "スコープ表の操作と名前検査の結果を表す。成功と、引数不正・メモリ不足・重複宣言・未定義名・const への再代入・型の不一致・定数式の範囲外を区別する" }
 }
 */
 typedef enum {
@@ -20,7 +20,8 @@ typedef enum {
     FC_SCOPE_DUPLICATE,
     FC_SCOPE_UNDEFINED,
     FC_SCOPE_CONST_REASSIGN,
-    FC_SCOPE_TYPE_MISMATCH
+    FC_SCOPE_TYPE_MISMATCH,
+    FC_SCOPE_OUT_OF_RANGE
 } FcScopeStatus;
 
 /*
@@ -216,6 +217,8 @@ void fc_reference_list_free(FcReferenceList *list);
     "IDENTの使用は、見えている宣言があるか調べる",
     "const・varの注釈と初期化式の型が合うかを調べる（型は右辺か注釈で決まる分だけ）",
     "代入は、代入先が const なら拒否し、代入先の型が決まっていれば値の型と照合する",
+    "二項演算（算術と比較）は両辺の型が一致するかを照合する。整数リテラルは相手の数値型に合わせて解釈する",
+    "整数リテラルだけの初期値・代入値・演算の相手側は、型が決まっている側の範囲で検査する（定数式の範囲）",
     "MEMBERの右側・MODULE_PATH・QUALIFIEDは検査しない（別のpackageの名前は後段で扱う）"
   ],
   "引数": {
@@ -224,7 +227,7 @@ void fc_reference_list_free(FcReferenceList *list);
     "references": "解決した使用箇所を追記する一覧。NULLなら記録しない。呼び出し前に0初期化しておく",
     "diagnostic": "エラー時の書込み先。NULLでも動くが、エラーの理由は分からなくなる"
   },
-  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED、const への代入はFC_SCOPE_CONST_REASSIGN、型の不一致はFC_SCOPE_TYPE_MISMATCH（いずれもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
+  "戻り値": [{ "FcScopeStatus": "成功はFC_SCOPE_OK。重複はFC_SCOPE_DUPLICATE、未定義はFC_SCOPE_UNDEFINED、const への代入はFC_SCOPE_CONST_REASSIGN、型の不一致はFC_SCOPE_TYPE_MISMATCH、定数式の範囲外はFC_SCOPE_OUT_OF_RANGE（いずれもdiagnosticに位置と説明を書く）、引数不正・メモリ不足はそれぞれのエラー" }],
   "副作用": {
     "diagnostic": "重複・未定義・const への代入・型の不一致の時に、位置と説明を書き込む。メモリ不足では書かない",
     "references": "使用箇所が解決できた時に1件ずつ追記する（失敗した検査の分は残してよい）"
