@@ -41,7 +41,8 @@ typedef struct {
     "method_capacity": "methodsの確保済みの要素数",
     "in_method": "メソッドの本体を検査中なら1",
     "receiver": "検査中のメソッドの受け手の型名の範囲。`this` の解決先になる",
-    "function": "検査中の FUNCTION または METHOD のノード。戻り値型の照合に使う。外側なら NULL。借用であり所有しない"
+    "function": "検査中の FUNCTION または METHOD のノード。戻り値型の照合に使う。外側なら NULL。借用であり所有しない",
+    "loop_depth": "検査中の while・for の本体の入れ子の深さ。0なら loop の外で、break・continue を拒否する。検査が進むと、関数の終わりには0に戻る"
   }
 }
 */
@@ -56,6 +57,7 @@ typedef struct {
     int in_method;
     FcSpan receiver;
     const FcAstNode *function;
+    int loop_depth;
 } Checker;
 
 /* 「this」の説明文。メソッドの本体の外で使われた時に使う */
@@ -178,6 +180,10 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 #define MESSAGE_ARGUMENT_COUNT "引数の個数が関数の引数の個数と一致しません"
 /* 引数の型が宣言の型と合わない時の説明文。位置は引数の式 */
 #define MESSAGE_ARGUMENT_TYPE "引数の型が宣言の型と一致しません"
+/* 条件式が bool でない時の説明文 */
+#define MESSAGE_CONDITION_NOT_BOOL "条件式は bool でなければなりません"
+/* loop の外で break・continue を使った時の説明文 */
+#define MESSAGE_OUTSIDE_LOOP "break と continue は loop の中だけで使えます"
 
 /*
 {
@@ -278,6 +284,50 @@ static int is_arithmetic_operator(const FcSource *source, const FcAstNode *node)
 
 /*
 {
+  "責務": { "is_bool_literal": "IDENTの綴りが bool のリテラル（true・false）かを調べる" },
+  "処理": ["範囲の綴りが true か false と一致するかを調べる"],
+  "引数": {
+    "source": "ソース",
+    "span": "IDENTの範囲"
+  },
+  "戻り値": [{ "int": "true か false なら1、違えば0" }],
+  "補足": ["字句は IDENT のままなので、名前として扱う前にこの関数で判定する"]
+}
+*/
+static int is_bool_literal(const FcSource *source, FcSpan span)
+{
+    return span_text_equals(source, span, "true") || span_text_equals(source, span, "false");
+}
+
+/*
+{
+  "責務": { "is_bool_operator": "OPERATORノードが bool を結果とする演算子（比較と論理）かを調べる" },
+  "処理": ["OPERATORの綴りを、== != < <= > >= && || と比べる"],
+  "引数": {
+    "source": "ソース",
+    "node": "調べるノード"
+  },
+  "戻り値": [{ "int": "bool を結果とする演算子なら1、違えば0" }]
+}
+*/
+static int is_bool_operator(const FcSource *source, const FcAstNode *node)
+{
+    static const char *const names[] = {"==", "!=", "<", "<=", ">", ">=", "&&", "||"};
+    size_t i;
+
+    if (node->kind != FC_AST_OPERATOR) {
+        return 0;
+    }
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (span_text_equals(source, node->span, names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+{
   "責務": { "is_numeric_type": "数値型（整数・float・double）かを調べる" },
   "引数": { "kind": "型" },
   "戻り値": [{ "int": "数値型なら1、bool・void・未確定などは0" }]
@@ -293,6 +343,7 @@ static int is_numeric_type(FcTypeKind kind)
   "責務": { "infer_expr": "式の型を、式の形と宣言済みの名前の型だけから推論する。決まらなければ未確定にする" },
   "処理": [
     "整数リテラルは untyped な int にする",
+    "true・false は bool とする（名前の表は見ない）",
     "宣言済みの名前は、その宣言の型を使う（未確定なら未確定）",
     "単項マイナスは整数の被演算子の型をそのまま使う",
     "算術の二項演算は、両辺が untyped なら untyped、同じ数値型どうしなら、その型にする",
@@ -325,6 +376,11 @@ static ExprType infer_expr(const Checker *checker, const FcAstNode *node)
         return unknown;
     case FC_AST_IDENT:
         if (span_text_equals(checker->source, node->span, "this")) {
+            return unknown;
+        }
+        /* true・false は bool のリテラルとして扱い、名前の表は見ない */
+        if (is_bool_literal(checker->source, node->span)) {
+            unknown.type = FC_TYPE_BOOL;
             return unknown;
         }
         found = fc_scope_lookup(checker->table, checker->source, node->span);
@@ -506,6 +562,71 @@ static FcScopeStatus check_binary_operands(Checker *checker, const FcAstNode *no
     }
     if (left.type != right.type) {
         set_diagnostic(checker, operator_node->span, MESSAGE_OPERAND_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "condition_type": "条件式の型を、式の形と宣言済みの名前から求める。比較・論理・否定は形から bool とする" },
+  "処理": [
+    "BINARY で演算子が比較（== != < <= > >=）または論理（&& ||）なら bool とする",
+    "UNARY で演算子が ! なら bool とする",
+    "それ以外は infer_expr の結果を使う"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "条件式のノード"
+  },
+  "戻り値": [{ "ExprType": "条件式の型。決まらなければ FC_TYPE_NONE" }],
+  "補足": ["比較の結果は宣言の型推論では未確定のままにする（02-型とメモリ.md の型推論）。ここだけ形から bool とみなす"]
+}
+*/
+static ExprType condition_type(const Checker *checker, const FcAstNode *node)
+{
+    ExprType boolean = {FC_TYPE_BOOL, 0};
+
+    if (node->kind == FC_AST_BINARY && node->child_count == 3
+        && is_bool_operator(checker->source, node->children[1])) {
+        return boolean;
+    }
+    if (node->kind == FC_AST_UNARY && node->child_count == 2
+        && is_operator_char(checker->source, node->children[0], '!')) {
+        return boolean;
+    }
+    return infer_expr(checker, node);
+}
+
+/*
+{
+  "責務": { "check_condition": "if・while・for の条件式が bool かを検査する。型が決まらない式と省略された条件は通す" },
+  "処理": [
+    "NULL または省略された条件（EMPTY）は通す",
+    "condition_type で型を求め、未確定なら検査しない",
+    "整数リテラルや整数の式（untyped を含む）、bool 以外の型は、条件式の位置で拒否する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "条件式のノード。EMPTY なら省略"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。bool でなければ FC_SCOPE_TYPE_MISMATCH" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_condition(Checker *checker, const FcAstNode *node)
+{
+    ExprType value;
+
+    if (node == NULL || node->kind == FC_AST_EMPTY) {
+        return FC_SCOPE_OK;
+    }
+    value = condition_type(checker, node);
+    if (value.type == FC_TYPE_NONE) {
+        return FC_SCOPE_OK;
+    }
+    if (value.untyped || value.type != FC_TYPE_BOOL) {
+        set_diagnostic(checker, node->span, MESSAGE_CONDITION_NOT_BOOL);
         return FC_SCOPE_TYPE_MISMATCH;
     }
     return FC_SCOPE_OK;
@@ -984,6 +1105,7 @@ static FcScopeStatus declare_method(Checker *checker, const FcAstNode *node)
   "責務": { "use_name": "使われているIDENTが、見えている宣言に解決できるかを調べ、解決先を記録する" },
   "処理": [
     "`this` は、メソッドの本体の中なら受け手の型の範囲に解決する。外なら位置付きで拒否する",
+    "true・false は bool のリテラルなので、宣言に解決せず参照にも記録せず通す",
     "それ以外は fc_scope_lookup で探し、見つからなければ位置付きで報告する",
     "解決できた時、参照の一覧があれば使用箇所と解決先を追記する"
   ],
@@ -1009,6 +1131,10 @@ static FcScopeStatus use_name(Checker *checker, const FcAstNode *ident)
             return FC_SCOPE_UNDEFINED;
         }
         return add_reference(checker, ident->span, checker->receiver, FC_SYMBOL_PARAM);
+    }
+    /* bool のリテラルは宣言を持たないので、参照として記録しない */
+    if (is_bool_literal(checker->source, ident->span)) {
+        return FC_SCOPE_OK;
     }
     found = fc_scope_lookup(checker->table, checker->source, ident->span);
     if (found == NULL) {
@@ -1198,7 +1324,9 @@ static FcScopeStatus resolve_assign(Checker *checker, const FcAstNode *node)
     "BLOCKは内側のスコープを開いて本体を検査する",
     "VAR_DECLは初期化式と注釈の型の検査の後に登録する",
     "ASSIGNは代入先の名前を使用として検査し、const への代入と型の照合を行い、その後に式を検査する",
-    "IF・WHILE・FOR・SWITCHは、条件・式・内側のブロックを順に検査する",
+    "IF・WHILE・FORは、条件式を check_condition で bool と照合してから、内側のブロックを順に検査する",
+    "WHILE・FORの本体は loop_depth を1つ増やして検査し、BREAK・CONTINUEは loop_depth が0なら拒否する",
+    "SWITCHは、対象・式・内側のブロックを順に検査する（loop_depth は変えない）",
     "FORは初期化の宣言を、条件・更新・本体から見えるスコープに入れる"
   ],
   "引数": {
@@ -1248,6 +1376,9 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
         return resolve_expr(checker, node->children[0]);
     case FC_AST_IF:
         status = resolve_expr(checker, node->children[0]);
+        if (status == FC_SCOPE_OK) {
+            status = check_condition(checker, node->children[0]);
+        }
         if (status != FC_SCOPE_OK) {
             return status;
         }
@@ -1260,10 +1391,17 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
         return FC_SCOPE_OK;
     case FC_AST_WHILE:
         status = resolve_expr(checker, node->children[0]);
+        if (status == FC_SCOPE_OK) {
+            status = check_condition(checker, node->children[0]);
+        }
         if (status != FC_SCOPE_OK) {
             return status;
         }
-        return resolve_stmt(checker, node->children[1]);
+        /* 本体は loop の中として検査する */
+        checker->loop_depth++;
+        status = resolve_stmt(checker, node->children[1]);
+        checker->loop_depth--;
+        return status;
     case FC_AST_FOR:
         /* 子は初期化・条件・更新・本体の4つ。初期化の宣言は for の内側のスコープに入る */
         status = fc_scope_enter(checker->table);
@@ -1275,10 +1413,16 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
             status = resolve_expr(checker, node->children[1]);
         }
         if (status == FC_SCOPE_OK) {
+            status = check_condition(checker, node->children[1]);
+        }
+        if (status == FC_SCOPE_OK) {
             status = resolve_stmt(checker, node->children[2]);
         }
         if (status == FC_SCOPE_OK) {
+            /* 本体は loop の中として検査する */
+            checker->loop_depth++;
             status = resolve_stmt(checker, node->children[3]);
+            checker->loop_depth--;
         }
         if (status != FC_SCOPE_OK) {
             return status;
@@ -1309,6 +1453,12 @@ static FcScopeStatus resolve_stmt(Checker *checker, const FcAstNode *node)
         return FC_SCOPE_OK;
     case FC_AST_BREAK:
     case FC_AST_CONTINUE:
+        /* 最内側の loop の中だけで使える。外側なら位置付きで拒否する */
+        if (checker->loop_depth == 0) {
+            set_diagnostic(checker, node->span, MESSAGE_OUTSIDE_LOOP);
+            return FC_SCOPE_OUTSIDE_LOOP;
+        }
+        return FC_SCOPE_OK;
     case FC_AST_EMPTY:
         return FC_SCOPE_OK;
     default:
@@ -1625,6 +1775,7 @@ FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, F
     checker.receiver.start.offset = 0;
     checker.receiver.end.offset = 0;
     checker.function = NULL;
+    checker.loop_depth = 0;
     checker.table = fc_scope_table_new();
     if (checker.table == NULL) {
         return FC_SCOPE_OUT_OF_MEMORY;

@@ -66,9 +66,9 @@ static int expect_error(const char *text, FcScopeStatus expected, const char *me
 /* ブロック・引数・for・メソッドのスコープ規則で、正しい名前が通ることを確認する */
 static int test_scope_accepts(void)
 {
-    CHECK(expect_ok("var a = 1; fn f(void) { var a = 2; if (1) { var a = 3; } }") == 0);
-    CHECK(expect_ok("fn f(void) { var x = 1; if (1) { var x = 2; } }") == 0);
-    CHECK(expect_ok("fn f(a: int) { if (1) { var a = 1; } }") == 0);
+    CHECK(expect_ok("var a = 1; fn f(void) { var a = 2; if (true) { var a = 3; } }") == 0);
+    CHECK(expect_ok("fn f(void) { var x = 1; if (true) { var x = 2; } }") == 0);
+    CHECK(expect_ok("fn f(a: int) { if (true) { var a = 1; } }") == 0);
     CHECK(expect_ok("fn f(void) { for (var i = 0; i < 3; i = i + 1) { var j = i; } }") == 0);
     CHECK(expect_ok("fn f(void) { switch (1) { case 1 { var a = 1; } default { var a = 2; } } }") == 0);
     CHECK(expect_ok("fn f(void) { g(); } fn g(void) { }") == 0);
@@ -176,7 +176,7 @@ static int test_const_and_var(void)
 /* 同じ型の同名メソッドの重複と、メソッドの外の this の拒否を確認する */
 static int test_method_and_this(void)
 {
-    CHECK(expect_ok("struct P { x: int = 1; } fn P.get(void) -> int { if (1) { return this.x; } return 0; }") == 0);
+    CHECK(expect_ok("struct P { x: int = 1; } fn P.get(void) -> int { if (true) { return this.x; } return 0; }") == 0);
     CHECK(expect_ok("struct P { x: int = 1; } struct Q { y: int = 2; } fn P.get(void) -> int { return 1; } fn Q.get(void) -> int { return 2; }") == 0);
     CHECK(expect_error("struct P { x: int = 1; } fn P.get(void) -> int { return 1; } fn P.get(void) -> int { return 2; }",
         FC_SCOPE_DUPLICATE, "同じ型に同じ名前のメソッドを2回宣言できません", 1, 67) == 0);
@@ -392,6 +392,60 @@ static int test_signature(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_control_conditions": "if・while・for の条件が bool のときだけ通り、break・continue は最内側の loop の中だけで通ることを確認する" },
+  "戻り値": [{ "int": "すべての確認が通れば0、失敗すれば1" }]
+}
+*/
+static int test_control_conditions(void)
+{
+    /* 許可: bool のリテラル・比較・論理・否定、for の省略、loop の中の switch と break */
+    CHECK(expect_ok("fn f(void) { while (true) { break; } }") == 0);
+    CHECK(expect_ok("fn f(void) { for (;;) { break; } }") == 0);
+    CHECK(expect_ok("fn f(void) { for (var i: int = 0; i < 3; i = i + 1) { continue; } }") == 0);
+    CHECK(expect_ok("fn f(void) { var b = true; if (b) { } else if (false) { } else { } }") == 0);
+    CHECK(expect_ok("fn f(a: int) { if (a < 3) { } while (a == 1 || a != 2) { break; } }") == 0);
+    CHECK(expect_ok("fn f(a: int) { if (!true) { } while (true) { if (a > 0) { break; } } }") == 0);
+    CHECK(expect_ok("fn f(void) { while (true) { switch (1) { case 1 { break; } } } }") == 0);
+    CHECK(expect_ok("fn f(void) { var b: bool = false; while (b) { } }") == 0);
+    /* 型が式の形から決まらない条件（関数呼び出し）は検査しない */
+    CHECK(expect_ok("fn g(void) -> int { return 1; } fn f(void) { if (g()) { } }") == 0);
+    /* 整数リテラルと整数型の名前は条件に置けない */
+    CHECK(expect_error("fn f(void) { if (1) { } }", FC_SCOPE_TYPE_MISMATCH,
+        "条件式は bool でなければなりません", 1, 18) == 0);
+    CHECK(expect_error("fn f(void) { while (0) { } }", FC_SCOPE_TYPE_MISMATCH,
+        "条件式は bool でなければなりません", 1, 21) == 0);
+    CHECK(expect_error("fn f(void) { var x: int = 1; while (x) { } }", FC_SCOPE_TYPE_MISMATCH,
+        "条件式は bool でなければなりません", 1, 37) == 0);
+    CHECK(expect_error("fn f(void) { for (var i: int = 0; 1; i = i + 1) { } }", FC_SCOPE_TYPE_MISMATCH,
+        "条件式は bool でなければなりません", 1, 35) == 0);
+    CHECK(expect_error("fn f(void) { var n: int = 0; for (; n; ) { } }", FC_SCOPE_TYPE_MISMATCH,
+        "条件式は bool でなければなりません", 1, 37) == 0);
+    /* 算術の結果（整数）も条件に置けない */
+    CHECK(expect_error("fn f(a: int) { if (a + 1) { } }", FC_SCOPE_TYPE_MISMATCH,
+        "条件式は bool でなければなりません", 1, 20) == 0);
+    /* bool の名前への整数の代入と、整数注釈への true は型の不一致 */
+    CHECK(expect_error("fn f(void) { var b = true; b = 1; }", FC_SCOPE_TYPE_MISMATCH,
+        "代入する値の型が変数の型と一致しません", 1, 32) == 0);
+    CHECK(expect_error("fn f(void) { var b: int = true; }", FC_SCOPE_TYPE_MISMATCH,
+        "宣言の型と初期化式の型が一致しません", 1, 27) == 0);
+    /* break と continue は loop の外、関数の境界の外、switch だけの中では拒否する */
+    CHECK(expect_error("fn f(void) { break; }", FC_SCOPE_OUTSIDE_LOOP,
+        "break と continue は loop の中だけで使えます", 1, 14) == 0);
+    CHECK(expect_error("fn f(void) { continue; }", FC_SCOPE_OUTSIDE_LOOP,
+        "break と continue は loop の中だけで使えます", 1, 14) == 0);
+    CHECK(expect_error("fn f(void) { if (true) { break; } }", FC_SCOPE_OUTSIDE_LOOP,
+        "break と continue は loop の中だけで使えます", 1, 26) == 0);
+    CHECK(expect_error("fn f(void) { while (true) { } break; }", FC_SCOPE_OUTSIDE_LOOP,
+        "break と continue は loop の中だけで使えます", 1, 31) == 0);
+    CHECK(expect_error("fn f(void) { while (true) { } } fn g(void) { break; }", FC_SCOPE_OUTSIDE_LOOP,
+        "break と continue は loop の中だけで使えます", 1, 46) == 0);
+    CHECK(expect_error("fn f(void) { switch (1) { case 1 { break; } } }", FC_SCOPE_OUTSIDE_LOOP,
+        "break と continue は loop の中だけで使えます", 1, 36) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_scope_accepts() != 0) {
@@ -419,6 +473,9 @@ int main(void)
         return 1;
     }
     if (test_signature() != 0) {
+        return 1;
+    }
+    if (test_control_conditions() != 0) {
         return 1;
     }
     printf("test_scope: ok\n");

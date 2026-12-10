@@ -473,6 +473,9 @@ static int test_control_flow_errors(void)
     CHECK(expect_error("fn f(void) { x = ; }", "式が必要です", 1, 18) == 0);
     CHECK(expect_error("fn f(void) { x 1; }", "';' が必要です", 1, 16) == 0);
     CHECK(expect_error("fn f(void) { for (i = 0 i < 3; ) { } }", "for の初期化の後に ';' が必要です", 1, 25) == 0);
+    /* for の初期化と更新は各1文。カンマで続けると、その節の後の区切りで拒否する */
+    CHECK(expect_error("fn f(void) { for (a = 0, b = 1; a < 3; a = a + 1) { } }", "for の初期化の後に ';' が必要です", 1, 24) == 0);
+    CHECK(expect_error("fn f(void) { for (;; a = 1, b = 2) { } }", "for の節を閉じる ')' が必要です", 1, 27) == 0);
     return 0;
 }
 
