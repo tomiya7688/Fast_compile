@@ -1082,3 +1082,276 @@ FcTypeStatus fc_check_array_index(const FcSource *source, const FcAstNode *index
     }
     return FC_TYPE_OK;
 }
+
+#if UINTPTR_MAX == UINT64_MAX
+/* 64bit環境では array<T> の表現が24byteであることを、コンパイル時に検査する */
+_Static_assert(sizeof(FcArrayValue) == FC_ARRAY_LAYOUT_SIZE, "array<T> の表現は64bit環境で32byteです");
+#endif
+
+/*
+{
+  "責務": { "array_value_clear": "array<T> の値を空の状態（data NULL、length 0、capacity 0、要素の大きさ 0）に戻す" },
+  "引数": { "value": "戻す値（NULL でないこと）" },
+  "副作用": { "value": "空の状態に書き換える" }
+}
+*/
+static void array_value_clear(FcArrayValue *value)
+{
+    value->data = NULL;
+    value->length = 0;
+    value->capacity = 0;
+    value->element_size = 0;
+}
+
+/*
+{
+  "責務": { "array_bytes_fit": "count 個の要素の総バイト数が size_t の範囲に収まるかを返す" },
+  "処理": [
+    "要素の大きさが 0 なら収まらないとする",
+    "count が SIZE_MAX を size で割った値以下なら収まる（乗算の溢れを避けるため、割り算で比べる）"
+  ],
+  "引数": {
+    "count": "要素の数",
+    "size": "要素1つの大きさ（バイト）"
+  },
+  "戻り値": [{ "int": "収まれば1、収まらないか size が 0 なら0" }]
+}
+*/
+static int array_bytes_fit(uint64_t count, uint64_t size)
+{
+    if (size == 0) {
+        return 0;
+    }
+    return count <= (uint64_t)SIZE_MAX / size;
+}
+
+/*
+{
+  "責務": { "fc_array_make_empty": "何も所有しない空の状態の array<T> を作る" },
+  "引数": { "value": "作成した値の書き込み先" },
+  "戻り値": [{ "FcArrayStatus": "成功は FC_ARRAY_OK。value が NULL なら FC_ARRAY_INVALID_ARGUMENT" }],
+  "副作用": { "value": "成功時に data を NULL、length と capacity を 0 にする" }
+}
+*/
+FcArrayStatus fc_array_make_empty(FcArrayValue *value)
+{
+    if (value == NULL) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    array_value_clear(value);
+    return FC_ARRAY_OK;
+}
+
+/*
+{
+  "責務": { "fc_array_make_owned": "確保済みの buffer を所有する array<T> を作る（所有の状態）" },
+  "処理": [
+    "value が NULL、data が NULL、capacity が 0、要素の大きさが 0 なら拒否する",
+    "length が capacity を超えれば拒否する",
+    "capacity 個の要素の総バイト数が size_t の範囲を超えれば FC_ARRAY_TOO_LARGE で拒否する"
+  ],
+  "引数": {
+    "data": "確保済みの buffer（drop で解放関数に渡す。解放関数は、その確保方法と対応するものを渡す）",
+    "length": "格納している要素の数",
+    "capacity": "buffer に確保した要素の数（1以上）",
+    "element_size": "要素1つの大きさ（バイト）。値に記録し、以後の drop と再配置は同じ大きさだけを受け付ける",
+    "value": "作成した値の書き込み先"
+  },
+  "戻り値": [{ "FcArrayStatus": "成功は FC_ARRAY_OK。不正は FC_ARRAY_INVALID_ARGUMENT、容量の超過は FC_ARRAY_TOO_LARGE" }],
+  "副作用": { "value": "成功時だけ値を書く。失敗時は書かない" }
+}
+*/
+FcArrayStatus fc_array_make_owned(void *data, uint64_t length, uint64_t capacity, uint64_t element_size,
+    FcArrayValue *value)
+{
+    if (value == NULL || data == NULL || capacity == 0 || element_size == 0 || length > capacity) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    if (!array_bytes_fit(capacity, element_size)) {
+        return FC_ARRAY_TOO_LARGE;
+    }
+    value->data = data;
+    value->length = length;
+    value->capacity = capacity;
+    value->element_size = element_size;
+    return FC_ARRAY_OK;
+}
+
+/*
+{
+  "責務": { "fc_array_value_length": "array<T> の格納している要素の数を返す" },
+  "引数": { "value": "調べる値" },
+  "戻り値": [{ "uint64_t": "要素の数。空の状態と NULL は 0" }]
+}
+*/
+uint64_t fc_array_value_length(const FcArrayValue *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    return value->length;
+}
+
+/*
+{
+  "責務": { "fc_array_value_capacity": "array<T> の buffer に確保した要素の数を返す" },
+  "引数": { "value": "調べる値" },
+  "戻り値": [{ "uint64_t": "容量。空の状態と NULL は 0" }]
+}
+*/
+uint64_t fc_array_value_capacity(const FcArrayValue *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    return value->capacity;
+}
+
+/*
+{
+  "責務": { "fc_array_value_is_owned": "array<T> が buffer を所有しているかを返す" },
+  "引数": { "value": "調べる値" },
+  "戻り値": [{ "int": "所有していれば1（長さ0でも可）、空の状態なら0。value が NULL なら0" }]
+}
+*/
+int fc_array_value_is_owned(const FcArrayValue *value)
+{
+    if (value == NULL) {
+        return 0;
+    }
+    return value->data != NULL;
+}
+
+/*
+{
+  "責務": { "fc_array_move": "所有を移動元から移動先へ移し、移動元を空の状態にする" },
+  "処理": [
+    "引数が NULL、または同じ値なら拒否する",
+    "移動先が所有の値を持つなら拒否する（解放し忘れを避ける）",
+    "値を移動先へ写し、移動元を空の状態にする"
+  ],
+  "引数": {
+    "source": "移動元の値。成功すると空の状態になる",
+    "destination": "移動先の値。所有の値を持たないこと"
+  },
+  "戻り値": [{ "FcArrayStatus": "成功は FC_ARRAY_OK。引数不正や移動先の所有値は FC_ARRAY_INVALID_ARGUMENT" }],
+  "副作用": { "source": "成功時は空の状態にする。失敗時は変えない", "destination": "成功時に移動元の値を書く" }
+}
+*/
+FcArrayStatus fc_array_move(FcArrayValue *source, FcArrayValue *destination)
+{
+    if (source == NULL || destination == NULL || source == destination) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    if (fc_array_value_is_owned(destination)) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    *destination = *source;
+    /* 移動元を空にして、移動元の drop で二重に解放しないようにする */
+    array_value_clear(source);
+    return FC_ARRAY_OK;
+}
+
+/*
+{
+  "責務": { "fc_array_drop": "array<T> の値を破棄する。所有時は要素を先頭から drop し、buffer を解放関数へ1回渡す" },
+  "処理": [
+    "値・解放関数が NULL、または要素の大きさが 0 なら拒否する",
+    "所有時は、要素の大きさが作成時の大きさと違えば拒否する",
+    "空の状態なら何もしない",
+    "所有時は length 個の要素の drop 関数を先頭から順に呼ぶ（drop 関数が NULL の要素は飛ばす）",
+    "値を空の状態にしてから、buffer を解放関数へ1回だけ渡す"
+  ],
+  "引数": {
+    "value": "破棄する値",
+    "element": "要素の記述（大きさと drop 関数）",
+    "free_fn": "解放の境界。所有時に buffer を引数として1回呼ぶ"
+  },
+  "戻り値": [{ "FcArrayStatus": "成功は FC_ARRAY_OK。引数不正は FC_ARRAY_INVALID_ARGUMENT" }],
+  "副作用": { "value": "空の状態に戻す", "free_fn": "所有時に buffer を1回呼ぶ", "要素": "drop 関数により、要素が持つ資源を解放する" }
+}
+*/
+FcArrayStatus fc_array_drop(FcArrayValue *value, FcArrayElement element, FcFreeFn free_fn)
+{
+    unsigned char *base;
+    void *buffer;
+    uint64_t index;
+
+    if (value == NULL || free_fn == NULL || element.size == 0) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    if (!fc_array_value_is_owned(value)) {
+        array_value_clear(value);
+        return FC_ARRAY_OK;
+    }
+    /* 作成時と違う大きさで要素を読むと、buffer の外を読むため拒否する */
+    if (element.size != value->element_size) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    buffer = value->data;
+    base = (unsigned char *)buffer;
+    /* 要素は先頭から末尾へ drop する。総バイト数は作成時に検査済みなので溢れない */
+    if (element.drop_fn != NULL) {
+        for (index = 0; index < value->length; index++) {
+            element.drop_fn(base + index * element.size, free_fn);
+        }
+    }
+    /* 解放の前に値を空にし、同じ値を再び drop しても解放しないようにする */
+    array_value_clear(value);
+    free_fn(buffer);
+    return FC_ARRAY_OK;
+}
+
+/*
+{
+  "責務": { "fc_array_relocate": "呼び出し側が確保した新しい buffer へ要素を移し替え、旧 buffer を1回だけ解放する" },
+  "処理": [
+    "値・新しい buffer・解放関数が NULL、要素の大きさ0、新しい容量0なら拒否する",
+    "所有時は、要素の大きさが作成時の大きさと違えば拒否する",
+    "新しい容量が length 未満、または新しい buffer が現在の buffer と同じなら拒否する",
+    "総バイト数が size_t の範囲を超えれば FC_ARRAY_TOO_LARGE で拒否する",
+    "所有時は length 個分の要素の bit を新しい buffer へ複製する（drop はしない）",
+    "旧 buffer が所有の時だけ解放関数へ1回渡し、data と capacity を新しい値にする"
+  ],
+  "引数": {
+    "value": "再配置する値",
+    "element": "要素の記述（大きさのみ使う）",
+    "new_data": "呼び出し側が確保した新しい buffer（NULL 不可）。成功後は value が所有する",
+    "new_capacity": "新しい buffer の要素数（length 以上）",
+    "free_fn": "解放の境界。旧 buffer が所有の時に1回呼ぶ"
+  },
+  "戻り値": [{ "FcArrayStatus": "成功は FC_ARRAY_OK。引数不正は FC_ARRAY_INVALID_ARGUMENT、容量の超過は FC_ARRAY_TOO_LARGE" }],
+  "副作用": { "value": "成功時は data と capacity を書く。失敗時は変えない", "free_fn": "成功時、旧 buffer が所有なら1回呼ぶ" }
+}
+*/
+FcArrayStatus fc_array_relocate(FcArrayValue *value, FcArrayElement element, void *new_data,
+    uint64_t new_capacity, FcFreeFn free_fn)
+{
+    void *old_buffer;
+
+    if (value == NULL || new_data == NULL || free_fn == NULL || element.size == 0 || new_capacity == 0) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    if (fc_array_value_is_owned(value) && element.size != value->element_size) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    if (new_capacity < value->length || value->data == new_data) {
+        return FC_ARRAY_INVALID_ARGUMENT;
+    }
+    if (!array_bytes_fit(new_capacity, element.size)) {
+        return FC_ARRAY_TOO_LARGE;
+    }
+    old_buffer = value->data;
+    value->element_size = element.size;
+    /* 要素は bit ごと新しい buffer へ移す。drop はしないので、要素の資源は残ったまま移動する */
+    if (old_buffer != NULL && value->length > 0) {
+        memcpy(new_data, old_buffer, (size_t)(value->length * element.size));
+    }
+    value->data = new_data;
+    value->capacity = new_capacity;
+    /* 旧 buffer は所有の時だけ、ちょうど1回解放する */
+    if (old_buffer != NULL) {
+        free_fn(old_buffer);
+    }
+    return FC_ARRAY_OK;
+}

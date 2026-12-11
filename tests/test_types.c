@@ -1040,6 +1040,418 @@ static int test_array_index_constant(void)
     return 0;
 }
 
+/* array<T> の解放の回数と、最後に解放した buffer の番地（解放後の値は読まず、番地だけ比べる） */
+static uint64_t array_free_count = 0;
+static uintptr_t array_last_freed = 0;
+
+/* 要素の drop の呼び出し順を記録する配列と件数 */
+static int array_drop_order[8];
+static uint64_t array_drop_count = 0;
+
+/*
+{
+  "責務": { "count_and_free": "解放の回数と番地を記録し、buffer を実際に解放する（ASan で二重解放と漏れを検出する）" },
+  "引数": { "pointer": "解放する buffer" },
+  "副作用": { "array_free_count": "1 増やす", "array_last_freed": "解放した番地を書く" }
+}
+*/
+static void count_and_free(void *pointer)
+{
+    array_free_count++;
+    array_last_freed = (uintptr_t)pointer;
+    free(pointer);
+}
+
+/*
+{
+  "責務": { "record_int_drop": "int 要素の drop を記録する。要素の値を drop の順に並べる" },
+  "引数": {
+    "element": "drop する int 要素の先頭",
+    "free_fn": "解放の境界（この要素は資源を持たないので使わない）"
+  },
+  "副作用": { "array_drop_order": "要素の値を順に書く", "array_drop_count": "1 増やす" }
+}
+*/
+static void record_int_drop(void *element, FcFreeFn free_fn)
+{
+    (void)free_fn;
+    /* 記録の配列を超える要素は数えるだけにし、範囲外の書込みを防ぐ */
+    if (array_drop_count < 8) {
+        array_drop_order[array_drop_count] = *(int *)element;
+    }
+    array_drop_count++;
+}
+
+/*
+{
+  "責務": { "drop_string_element": "string 要素の drop。fc_string_drop に解放の境界を渡す" },
+  "引数": {
+    "element": "drop する FcStringValue の先頭",
+    "free_fn": "解放の境界"
+  }
+}
+*/
+static void drop_string_element(void *element, FcFreeFn free_fn)
+{
+    (void)fc_string_drop((FcStringValue *)element, free_fn);
+}
+
+/*
+{
+  "責務": { "test_array_layout_and_empty_state": "array<T> の表現の大きさと、空の状態の作成・drop を検査する" },
+  "処理": [
+    "64bit環境では構造体の大きさが24byteであることを確かめる",
+    "空の状態は何も所有せず、drop しても解放しないことを確かめる",
+    "作成に NULL を渡すと拒否することを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_layout_and_empty_state(void)
+{
+    FcArrayValue value;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+
+#if UINTPTR_MAX == UINT64_MAX
+    CHECK(sizeof(FcArrayValue) == FC_ARRAY_LAYOUT_SIZE);
+#endif
+    CHECK(fc_array_make_empty(NULL) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_empty(&value) == FC_ARRAY_OK);
+    CHECK(value.data == NULL);
+    CHECK(fc_array_value_length(&value) == 0);
+    CHECK(fc_array_value_capacity(&value) == 0);
+    CHECK(fc_array_value_is_owned(&value) == 0);
+    CHECK(fc_array_value_is_owned(NULL) == 0);
+    array_free_count = 0;
+    array_drop_count = 0;
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 0);
+    CHECK(array_drop_count == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_owned_empty_frees_buffer_only": "長さ0の所有配列は、要素を drop せず buffer だけを1回解放することを検査する" },
+  "処理": [
+    "確保した buffer を長さ0・容量4で所有させる",
+    "drop で要素の drop が呼ばれず、buffer が1回だけ解放されることを確かめる",
+    "空の状態になった後の drop で再び解放しないことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_owned_empty_frees_buffer_only(void)
+{
+    FcArrayValue value;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+    int *buffer = malloc(4 * sizeof(int));
+    uintptr_t address = (uintptr_t)buffer;
+
+    CHECK(buffer != NULL);
+    CHECK(fc_array_make_owned(buffer, 0, 4, sizeof(int), &value) == FC_ARRAY_OK);
+    CHECK(fc_array_value_is_owned(&value) == 1);
+    CHECK(fc_array_value_length(&value) == 0);
+    CHECK(fc_array_value_capacity(&value) == 4);
+    array_free_count = 0;
+    array_drop_count = 0;
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_drop_count == 0);
+    CHECK(array_free_count == 1);
+    CHECK(array_last_freed == address);
+    CHECK(fc_array_value_is_owned(&value) == 0);
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_drop_elements_in_order": "非空の所有配列の drop が要素を先頭から順に drop し、buffer を1回解放することを検査する" },
+  "処理": [
+    "値 10・20・30 の int 要素を持つ所有配列を作る",
+    "drop で要素の drop が先頭から順に呼ばれ、buffer が1回解放されることを確かめる",
+    "空の状態になった後の drop で何も呼ばれないことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_drop_elements_in_order(void)
+{
+    FcArrayValue value;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+    int *buffer = malloc(3 * sizeof(int));
+
+    CHECK(buffer != NULL);
+    buffer[0] = 10;
+    buffer[1] = 20;
+    buffer[2] = 30;
+    CHECK(fc_array_make_owned(buffer, 3, 3, sizeof(int), &value) == FC_ARRAY_OK);
+    CHECK(fc_array_value_length(&value) == 3);
+    array_free_count = 0;
+    array_drop_count = 0;
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_drop_count == 3);
+    CHECK(array_drop_order[0] == 10);
+    CHECK(array_drop_order[1] == 20);
+    CHECK(array_drop_order[2] == 30);
+    CHECK(array_free_count == 1);
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_drop_count == 3);
+    CHECK(array_free_count == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_drop_owned_strings": "string 要素の drop が、所有する string の資源だけを解放し、literal は解放しないことを検査する" },
+  "処理": [
+    "所有する string、literal の string、所有する string の3要素を持つ配列を作る",
+    "drop で所有する2つの string と配列の buffer の計3回だけ解放されることを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_drop_owned_strings(void)
+{
+    FcArrayValue value;
+    FcArrayElement element = { sizeof(FcStringValue), drop_string_element };
+    FcStringValue *items = malloc(3 * sizeof(FcStringValue));
+    char *first = malloc(2);
+    char *second = malloc(3);
+
+    CHECK(items != NULL && first != NULL && second != NULL);
+    memcpy(first, "ab", 2);
+    memcpy(second, "cde", 3);
+    CHECK(fc_string_make_owned(first, 2, &items[0]) == FC_STRING_OK);
+    CHECK(fc_string_make_literal("lit", 3, &items[1]) == FC_STRING_OK);
+    CHECK(fc_string_make_owned(second, 3, &items[2]) == FC_STRING_OK);
+    CHECK(fc_array_make_owned(items, 3, 3, sizeof(FcStringValue), &value) == FC_ARRAY_OK);
+    array_free_count = 0;
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 3);
+    CHECK(array_last_freed == (uintptr_t)items);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_move_no_double_free": "move は所有を移し、移動元の drop で解放せず、移動先の drop で1回だけ解放することを検査する" },
+  "処理": [
+    "所有配列を空の移動先へ移し、移動元が空の状態になることを確かめる",
+    "移動元の drop では解放しないことを確かめる",
+    "所有値を持つ移動先への移動は拒否し、移動元を変えないことを確かめる",
+    "移動先の drop で1回だけ解放することを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_move_no_double_free(void)
+{
+    FcArrayValue source;
+    FcArrayValue destination;
+    FcArrayValue other;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+    int *buffer = malloc(2 * sizeof(int));
+    int *other_buffer = malloc(sizeof(int));
+
+    CHECK(buffer != NULL && other_buffer != NULL);
+    buffer[0] = 1;
+    buffer[1] = 2;
+    other_buffer[0] = 3;
+    CHECK(fc_array_make_owned(buffer, 2, 2, sizeof(int), &source) == FC_ARRAY_OK);
+    CHECK(fc_array_make_empty(&destination) == FC_ARRAY_OK);
+    CHECK(fc_array_make_owned(other_buffer, 1, 1, sizeof(int), &other) == FC_ARRAY_OK);
+    CHECK(fc_array_move(&source, &destination) == FC_ARRAY_OK);
+    CHECK(fc_array_value_is_owned(&source) == 0);
+    CHECK(fc_array_value_length(&source) == 0);
+    CHECK(fc_array_value_capacity(&source) == 0);
+    CHECK(fc_array_value_is_owned(&destination) == 1);
+    CHECK(fc_array_value_length(&destination) == 2);
+    array_free_count = 0;
+    array_drop_count = 0;
+    CHECK(fc_array_drop(&source, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 0);
+    CHECK(array_drop_count == 0);
+    CHECK(fc_array_move(&other, &destination) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_value_is_owned(&other) == 1);
+    CHECK(fc_array_drop(&destination, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_drop_count == 2);
+    CHECK(array_drop_order[0] == 1);
+    CHECK(array_drop_order[1] == 2);
+    CHECK(array_free_count == 1);
+    CHECK(fc_array_drop(&other, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 2);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_relocate_no_double_free": "再配置は要素を新しい buffer へ複製し、旧 buffer を1回だけ解放することを検査する" },
+  "処理": [
+    "要素 10・20 の所有配列を、容量の大きい新しい buffer へ再配置する",
+    "旧 buffer が1回だけ解放され、要素が新しい buffer で読めることを確かめる",
+    "drop で要素が1回ずつ drop され、新しい buffer が1回だけ解放されることを確かめる",
+    "空の状態から再配置すると、解放が起きないことを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_relocate_no_double_free(void)
+{
+    FcArrayValue value;
+    FcArrayValue empty;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+    int *old_buffer = malloc(2 * sizeof(int));
+    int *new_buffer = malloc(4 * sizeof(int));
+    int *empty_buffer = malloc(2 * sizeof(int));
+    uintptr_t old_address = (uintptr_t)old_buffer;
+    uintptr_t new_address = (uintptr_t)new_buffer;
+
+    CHECK(old_buffer != NULL && new_buffer != NULL && empty_buffer != NULL);
+    old_buffer[0] = 10;
+    old_buffer[1] = 20;
+    CHECK(fc_array_make_owned(old_buffer, 2, 2, sizeof(int), &value) == FC_ARRAY_OK);
+    array_free_count = 0;
+    CHECK(fc_array_relocate(&value, element, new_buffer, 4, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 1);
+    CHECK(array_last_freed == old_address);
+    CHECK(value.data == (void *)new_buffer);
+    CHECK(fc_array_value_length(&value) == 2);
+    CHECK(fc_array_value_capacity(&value) == 4);
+    CHECK(new_buffer[0] == 10);
+    CHECK(new_buffer[1] == 20);
+    array_drop_count = 0;
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_drop_count == 2);
+    CHECK(array_drop_order[0] == 10);
+    CHECK(array_drop_order[1] == 20);
+    CHECK(array_free_count == 2);
+    CHECK(array_last_freed == new_address);
+    CHECK(fc_array_make_empty(&empty) == FC_ARRAY_OK);
+    CHECK(fc_array_relocate(&empty, element, empty_buffer, 2, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 2);
+    CHECK(fc_array_value_is_owned(&empty) == 1);
+    CHECK(fc_array_drop(&empty, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 3);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_relocate_rejects": "再配置の不正（容量不足、同じ buffer、NULL、容量の超過）は値を変えず拒否することを検査する" },
+  "処理": [
+    "新しい容量が length 未満の時は拒否し、旧 buffer を解放しないことを確かめる",
+    "新しい buffer が旧 buffer と同じ時は拒否することを確かめる",
+    "新しい buffer が NULL、容量が0、解放関数が NULL の時は拒否することを確かめる",
+    "容量の総バイト数が超過する時は FC_ARRAY_TOO_LARGE で拒否することを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_relocate_rejects(void)
+{
+    FcArrayValue value;
+    FcArrayValue empty;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+    FcArrayElement huge = { UINT64_MAX, record_int_drop };
+    int *buffer = malloc(2 * sizeof(int));
+    int dummy = 0;
+    uintptr_t address = (uintptr_t)buffer;
+
+    CHECK(buffer != NULL);
+    buffer[0] = 5;
+    buffer[1] = 6;
+    CHECK(fc_array_make_owned(buffer, 2, 2, sizeof(int), &value) == FC_ARRAY_OK);
+    array_free_count = 0;
+    CHECK(fc_array_relocate(&value, element, &dummy, 1, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(&value, element, buffer, 4, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(&value, element, NULL, 4, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(&value, element, &dummy, 0, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(&value, element, &dummy, 4, NULL) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(NULL, element, &dummy, 4, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(&value, huge, &dummy, 2, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_empty(&empty) == FC_ARRAY_OK);
+    CHECK(fc_array_relocate(&empty, huge, &dummy, 2, count_and_free) == FC_ARRAY_TOO_LARGE);
+    CHECK(array_free_count == 0);
+    CHECK((uintptr_t)value.data == address);
+    CHECK(fc_array_value_capacity(&value) == 2);
+    CHECK(fc_array_drop(&value, element, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_free_count == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_invalid_arguments": "作成・drop・移動の引数不正と容量の超過を拒否することを検査する" },
+  "処理": [
+    "作成で NULL の data、容量0、長さが容量超え、要素の大きさ0、容量の超過を拒否する",
+    "drop で NULL の値・解放関数、要素の大きさ0を拒否する",
+    "移動で NULL と同じ値を拒否する"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_invalid_arguments(void)
+{
+    FcArrayValue value;
+    FcArrayElement element = { sizeof(int), record_int_drop };
+    FcArrayElement zero = { 0, record_int_drop };
+    int dummy = 0;
+
+    CHECK(fc_array_make_owned(&dummy, 0, 1, sizeof(int), NULL) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_owned(NULL, 0, 1, sizeof(int), &value) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_owned(&dummy, 0, 0, sizeof(int), &value) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_owned(&dummy, 2, 1, sizeof(int), &value) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_owned(&dummy, 0, 1, 0, &value) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_make_owned(&dummy, 0, SIZE_MAX / sizeof(int) + 1, sizeof(int), &value) == FC_ARRAY_TOO_LARGE);
+    CHECK(fc_array_make_empty(&value) == FC_ARRAY_OK);
+    CHECK(fc_array_value_is_owned(&value) == 0);
+    CHECK(fc_array_drop(NULL, element, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_drop(&value, element, NULL) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_drop(&value, zero, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_move(NULL, &value) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_move(&value, NULL) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_move(&value, &value) == FC_ARRAY_INVALID_ARGUMENT);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_element_size_mismatch": "所有の配列を、作成時と違う要素の大きさで drop・再配置すると拒否し、値と buffer を変えないことを検査する" },
+  "処理": [
+    "int の所有配列を、大きさ8の記述で drop しても解放しないことを確かめる",
+    "同じ記述で再配置しても拒否し、旧 buffer を解放しないことを確かめる",
+    "正しい大きさで drop すると、1回だけ解放されることを確かめる"
+  ],
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_element_size_mismatch(void)
+{
+    FcArrayValue value;
+    FcArrayElement wide = { 8, record_int_drop };
+    FcArrayElement right = { sizeof(int), record_int_drop };
+    int *buffer = malloc(2 * sizeof(int));
+    int dummy = 0;
+
+    CHECK(buffer != NULL);
+    buffer[0] = 7;
+    buffer[1] = 8;
+    CHECK(fc_array_make_owned(buffer, 2, 2, sizeof(int), &value) == FC_ARRAY_OK);
+    array_free_count = 0;
+    array_drop_count = 0;
+    CHECK(fc_array_drop(&value, wide, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(fc_array_relocate(&value, wide, &dummy, 4, count_and_free) == FC_ARRAY_INVALID_ARGUMENT);
+    CHECK(array_free_count == 0);
+    CHECK(array_drop_count == 0);
+    CHECK(fc_array_value_is_owned(&value) == 1);
+    CHECK(fc_array_drop(&value, right, count_and_free) == FC_ARRAY_OK);
+    CHECK(array_drop_count == 2);
+    CHECK(array_free_count == 1);
+    return 0;
+}
+
 int main(void)
 {
     if (test_array_type_identity() != 0) {
@@ -1121,6 +1533,33 @@ int main(void)
         return 1;
     }
     if (test_const_expr_invalid_arguments() != 0) {
+        return 1;
+    }
+    if (test_array_layout_and_empty_state() != 0) {
+        return 1;
+    }
+    if (test_array_owned_empty_frees_buffer_only() != 0) {
+        return 1;
+    }
+    if (test_array_drop_elements_in_order() != 0) {
+        return 1;
+    }
+    if (test_array_drop_owned_strings() != 0) {
+        return 1;
+    }
+    if (test_array_move_no_double_free() != 0) {
+        return 1;
+    }
+    if (test_array_relocate_no_double_free() != 0) {
+        return 1;
+    }
+    if (test_array_relocate_rejects() != 0) {
+        return 1;
+    }
+    if (test_array_invalid_arguments() != 0) {
+        return 1;
+    }
+    if (test_array_element_size_mismatch() != 0) {
         return 1;
     }
     puts("test_types: OK");
