@@ -1601,8 +1601,271 @@ static int test_slice_equal(void)
     return 0;
 }
 
+/* Result の drop 関数が呼ばれた回数と、最後に渡された値（Ok 側と Err 側を別に数える） */
+static int result_ok_drops;
+static int result_err_drops;
+
+/*
+{
+  "責務": { "result_ok_drop": "Ok 側の drop 関数の代わり。呼ばれた回数を数える" },
+  "引数": { "element": "drop する値の位置", "free_fn": "解放の境界（使わない）" }
+}
+*/
+static void result_ok_drop(void *element, FcFreeFn free_fn)
+{
+    (void)element;
+    (void)free_fn;
+    result_ok_drops++;
+}
+
+/*
+{
+  "責務": { "result_err_drop": "Err 側の drop 関数の代わり。呼ばれた回数を数える" },
+  "引数": { "element": "drop する値の位置", "free_fn": "解放の境界（使わない）" }
+}
+*/
+static void result_err_drop(void *element, FcFreeFn free_fn)
+{
+    (void)element;
+    (void)free_fn;
+    result_err_drops++;
+}
+
+/*
+{
+  "責務": { "test_result_member_types": "Result の .ok / .value / .error の型（bool・T・E）と未知のメンバの拒否、型の同一性、move-only の判定を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_member_types(void)
+{
+    /* 綴り: "ok value error message int string int" */
+    const char *text = "ok value error message int string int";
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    FcResultType int_string = {make_span(23, 26), make_span(27, 33)};
+    FcResultType int_string_again = {make_span(34, 37), make_span(27, 33)};
+    FcResultType string_int = {make_span(27, 33), make_span(23, 26)};
+    FcSpan span;
+
+    CHECK(fc_result_member_from_name(&source, make_span(0, 2)) == FC_RESULT_MEMBER_OK);
+    CHECK(fc_result_member_from_name(&source, make_span(3, 8)) == FC_RESULT_MEMBER_VALUE);
+    CHECK(fc_result_member_from_name(&source, make_span(9, 14)) == FC_RESULT_MEMBER_ERROR);
+    CHECK(fc_result_member_from_name(&source, make_span(15, 22)) == FC_RESULT_MEMBER_UNKNOWN);
+    /* 先頭が一致するだけの綴りは別の名前 */
+    CHECK(fc_result_member_from_name(&source, make_span(0, 1)) == FC_RESULT_MEMBER_UNKNOWN);
+    CHECK(fc_result_member_from_name(NULL, make_span(0, 2)) == FC_RESULT_MEMBER_UNKNOWN);
+
+    CHECK(fc_result_member_type(FC_RESULT_MEMBER_OK) == FC_RESULT_TYPE_BOOL);
+    CHECK(fc_result_member_type(FC_RESULT_MEMBER_VALUE) == FC_RESULT_TYPE_T);
+    CHECK(fc_result_member_type(FC_RESULT_MEMBER_ERROR) == FC_RESULT_TYPE_E);
+    CHECK(fc_result_member_type(FC_RESULT_MEMBER_UNKNOWN) == FC_RESULT_TYPE_NONE);
+
+    /* .value は T、.error は E の綴りを返す。.ok は bool なので範囲を持たない */
+    CHECK(fc_result_member_span(FC_RESULT_MEMBER_VALUE, int_string, &span) == 1);
+    CHECK(span.start.offset == 23 && span.end.offset == 26);
+    CHECK(fc_result_member_span(FC_RESULT_MEMBER_ERROR, int_string, &span) == 1);
+    CHECK(span.start.offset == 27 && span.end.offset == 33);
+    CHECK(fc_result_member_span(FC_RESULT_MEMBER_OK, int_string, &span) == 0);
+    CHECK(fc_result_member_span(FC_RESULT_MEMBER_UNKNOWN, int_string, &span) == 0);
+    CHECK(fc_result_member_span(FC_RESULT_MEMBER_VALUE, int_string, NULL) == 0);
+
+    CHECK(fc_result_type_same(&source, int_string, int_string_again) == 1);
+    CHECK(fc_result_type_same(&source, int_string, string_int) == 0);
+    CHECK(fc_result_type_same(NULL, int_string, int_string_again) == 0);
+
+    CHECK(fc_result_type_is_move_only(0, 0) == 0);
+    CHECK(fc_result_type_is_move_only(1, 0) == 1);
+    CHECK(fc_result_type_is_move_only(0, 1) == 1);
+    CHECK(fc_result_type_is_move_only(1, 1) == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_result_layout": "Result の配置（payload の位置と全体の大きさ）と、不正・溢れの拒否を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_layout(void)
+{
+    FcResultLayout layout;
+
+    /* int(4,4) と long(8,8): payload は offset 8、全体は16 */
+    CHECK(fc_result_layout_make(4, 4, 8, 8, &layout) == FC_RESULT_OK);
+    CHECK(layout.payload_offset == 8 && layout.size == 16 && layout.align == 8);
+    CHECK(layout.ok_size == 4 && layout.err_size == 8);
+    /* 1 byte 同士: tag の直後（offset 1）、全体は2 */
+    CHECK(fc_result_layout_make(1, 1, 1, 1, &layout) == FC_RESULT_OK);
+    CHECK(layout.payload_offset == 1 && layout.size == 2 && layout.align == 1);
+    /* payload は大きい側の20。alignment 4 の offset 4 から始まり、全体は24 */
+    CHECK(fc_result_layout_make(20, 4, 1, 1, &layout) == FC_RESULT_OK);
+    CHECK(layout.payload_offset == 4 && layout.size == 24 && layout.align == 4);
+    /* 不正: 大きさ0、alignment が2の冪でない・0、出力が NULL */
+    CHECK(fc_result_layout_make(0, 1, 1, 1, &layout) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_layout_make(1, 1, 0, 1, &layout) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_layout_make(1, 3, 1, 1, &layout) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_layout_make(1, 1, 1, 0, &layout) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_layout_make(1, 1, 1, 1, NULL) == FC_RESULT_INVALID_ARGUMENT);
+    /* 総バイト数が uint64 を超えるなら表現できない */
+    CHECK(fc_result_layout_make(UINT64_MAX, 1, 1, 1, &layout) == FC_RESULT_TOO_LARGE);
+    CHECK(fc_result_layout_make(UINT64_MAX - 8, 8, 1, 1, &layout) == FC_RESULT_TOO_LARGE);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_result_active_side_access": "Ok と Err の値の取り出しと、誤った側のアクセスが位置を書かず WRONG_SIDE になることを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_active_side_access(void)
+{
+    FcResultLayout layout;
+    uint64_t block[2];
+    int ok_value = 42;
+    long err_value = -7;
+    int is_ok = -1;
+    void *position = NULL;
+    void *sentinel = &is_ok;
+
+    CHECK(fc_result_layout_make(sizeof(int), sizeof(int), sizeof(long), sizeof(long), &layout) == FC_RESULT_OK);
+    CHECK(layout.size <= sizeof(block));
+
+    /* Ok: .ok は真、.value は値を返し、.error は誤った側 */
+    CHECK(fc_result_make_ok(block, layout, &ok_value) == FC_RESULT_OK);
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_OK && is_ok == 1);
+    CHECK(fc_result_value(block, layout, &position) == FC_RESULT_OK);
+    CHECK(*(int *)position == 42);
+    position = sentinel;
+    CHECK(fc_result_error(block, layout, &position) == FC_RESULT_WRONG_SIDE);
+    CHECK(position == sentinel);
+
+    /* Err: .ok は偽、.error は値を返し、.value は誤った側 */
+    CHECK(fc_result_make_err(block, layout, &err_value) == FC_RESULT_OK);
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_OK && is_ok == 0);
+    CHECK(fc_result_error(block, layout, &position) == FC_RESULT_OK);
+    CHECK(*(long *)position == -7);
+    position = sentinel;
+    CHECK(fc_result_value(block, layout, &position) == FC_RESULT_WRONG_SIDE);
+    CHECK(position == sentinel);
+
+    /* 不正な引数 */
+    CHECK(fc_result_make_ok(NULL, layout, &ok_value) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_make_ok(block, layout, NULL) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_value(block, layout, NULL) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_is_ok(NULL, &is_ok) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_is_ok(block, NULL) == FC_RESULT_INVALID_ARGUMENT);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_result_invalid_tag": "tag が0（値なし）や破損の時は、どの側も読めず引数の誤りになることを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_invalid_tag(void)
+{
+    FcResultLayout layout;
+    uint64_t block[2] = {0, 0};
+    int is_ok = -1;
+    void *position = NULL;
+
+    CHECK(fc_result_layout_make(sizeof(int), sizeof(int), sizeof(int), sizeof(int), &layout) == FC_RESULT_OK);
+    /* ゼロで初期化した領域は有効な Ok ではない */
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_INVALID_ARGUMENT && is_ok == -1);
+    CHECK(fc_result_value(block, layout, &position) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_error(block, layout, &position) == FC_RESULT_INVALID_ARGUMENT);
+    /* 0・1・2 以外の tag は破損 */
+    ((unsigned char *)block)[0] = 3;
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_value(block, layout, &position) == FC_RESULT_INVALID_ARGUMENT);
+    ((unsigned char *)block)[0] = 255;
+    CHECK(fc_result_error(block, layout, &position) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(position == NULL);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_result_drop_and_move": "drop が有効な側だけを1回 drop すること、二重 drop がないこと、移動後の移動元が空になることを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_drop_and_move(void)
+{
+    FcResultLayout layout;
+    uint64_t block[2];
+    uint64_t other[2];
+    int ok_value = 1;
+    int err_value = 2;
+    int is_ok = 0;
+
+    CHECK(fc_result_layout_make(sizeof(int), sizeof(int), sizeof(int), sizeof(int), &layout) == FC_RESULT_OK);
+    result_ok_drops = 0;
+    result_err_drops = 0;
+
+    /* Ok を drop すると Ok 側だけが1回。再 drop は何もしない */
+    CHECK(fc_result_make_ok(block, layout, &ok_value) == FC_RESULT_OK);
+    CHECK(fc_result_drop(block, layout, result_ok_drop, result_err_drop, free) == FC_RESULT_OK);
+    CHECK(result_ok_drops == 1 && result_err_drops == 0);
+    CHECK(fc_result_drop(block, layout, result_ok_drop, result_err_drop, free) == FC_RESULT_OK);
+    CHECK(result_ok_drops == 1 && result_err_drops == 0);
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_INVALID_ARGUMENT);
+
+    /* Err を drop すると Err 側だけが1回。drop 関数が NULL の側は飛ばす */
+    CHECK(fc_result_make_err(block, layout, &err_value) == FC_RESULT_OK);
+    CHECK(fc_result_drop(block, layout, NULL, result_err_drop, free) == FC_RESULT_OK);
+    CHECK(result_ok_drops == 1 && result_err_drops == 1);
+    CHECK(fc_result_make_err(block, layout, &err_value) == FC_RESULT_OK);
+    CHECK(fc_result_drop(block, layout, result_ok_drop, NULL, free) == FC_RESULT_OK);
+    CHECK(result_ok_drops == 1 && result_err_drops == 1);
+    /* 不正な引数 */
+    CHECK(fc_result_drop(NULL, layout, NULL, NULL, free) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_drop(block, layout, NULL, NULL, NULL) == FC_RESULT_INVALID_ARGUMENT);
+
+    /* 移動: 移動先へ値が移り、移動元は空（drop しても何も起きない） */
+    memset(other, 0, sizeof(other));
+    CHECK(fc_result_make_ok(block, layout, &ok_value) == FC_RESULT_OK);
+    CHECK(fc_result_move(block, other, layout) == FC_RESULT_OK);
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_is_ok(other, &is_ok) == FC_RESULT_OK && is_ok == 1);
+    CHECK(fc_result_drop(block, layout, result_ok_drop, result_err_drop, free) == FC_RESULT_OK);
+    CHECK(result_ok_drops == 1);
+    CHECK(fc_result_drop(other, layout, result_ok_drop, result_err_drop, free) == FC_RESULT_OK);
+    CHECK(result_ok_drops == 2);
+    /* 移動先が値を持つなら拒否し、どちらも変えない */
+    CHECK(fc_result_make_ok(block, layout, &ok_value) == FC_RESULT_OK);
+    CHECK(fc_result_make_err(other, layout, &err_value) == FC_RESULT_OK);
+    CHECK(fc_result_move(block, other, layout) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_OK && is_ok == 1);
+    CHECK(fc_result_is_ok(other, &is_ok) == FC_RESULT_OK && is_ok == 0);
+    /* 移動元が値を持たない、同じ領域、NULL は拒否 */
+    CHECK(fc_result_move(block, block, layout) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_move(NULL, other, layout) == FC_RESULT_INVALID_ARGUMENT);
+    memset(other, 0, sizeof(other));
+    memset(block, 0, sizeof(block));
+    CHECK(fc_result_move(block, other, layout) == FC_RESULT_INVALID_ARGUMENT);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_result_member_types() != 0) {
+        return 1;
+    }
+    if (test_result_layout() != 0) {
+        return 1;
+    }
+    if (test_result_active_side_access() != 0) {
+        return 1;
+    }
+    if (test_result_invalid_tag() != 0) {
+        return 1;
+    }
+    if (test_result_drop_and_move() != 0) {
+        return 1;
+    }
     if (test_array_type_identity() != 0) {
         return 1;
     }

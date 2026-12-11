@@ -1454,3 +1454,423 @@ FcSliceStatus fc_slice_equal(const FcSliceValue *left, const FcSliceValue *right
     *equal = 1;
     return FC_SLICE_OK;
 }
+
+/* Result の tag の値。0 は値なし（drop 済み・移動元・未初期化）で、有効な値には使わない */
+#define RESULT_TAG_EMPTY 0u
+#define RESULT_TAG_OK 1u
+#define RESULT_TAG_ERR 2u
+
+/*
+{
+  "責務": { "result_tag_read": "領域の先頭の tag を読む" },
+  "引数": { "block": "Result の領域（NULL でないこと）" },
+  "戻り値": [{ "unsigned char": "tag の値" }]
+}
+*/
+static unsigned char result_tag_read(const void *block)
+{
+    return *(const unsigned char *)block;
+}
+
+/*
+{
+  "責務": { "result_tag_write": "領域の先頭へ tag を書く" },
+  "引数": { "block": "Result の領域（NULL でないこと）", "tag": "書く値" },
+  "副作用": { "block": "tag を書き換える" }
+}
+*/
+static void result_tag_write(void *block, unsigned char tag)
+{
+    *(unsigned char *)block = tag;
+}
+
+/*
+{
+  "責務": { "result_layout_valid": "配置が fc_result_layout_make の結果として整合しているかを返す" },
+  "処理": ["align が2の冪で、payload_offset が1以上・align の倍数、size が align の倍数で payload_offset 以上であることを確かめる", "大きさが0でなく、payload_offset + 大きい方の大きさ が size 以内であることを確かめる"],
+  "引数": { "layout": "検査する配置" },
+  "戻り値": [{ "int": "整合していれば1、そうでなければ0" }]
+}
+*/
+static int result_layout_valid(FcResultLayout layout)
+{
+    uint64_t payload = layout.ok_size > layout.err_size ? layout.ok_size : layout.err_size;
+
+    if (layout.align == 0 || (layout.align & (layout.align - 1)) != 0) {
+        return 0;
+    }
+    if (layout.ok_size == 0 || layout.err_size == 0) {
+        return 0;
+    }
+    if (layout.payload_offset == 0 || layout.payload_offset % layout.align != 0 || layout.size % layout.align != 0) {
+        return 0;
+    }
+    /* 溢れを避けるため、引き算で比べる */
+    if (layout.size < layout.payload_offset || payload > layout.size - layout.payload_offset) {
+        return 0;
+    }
+    return 1;
+}
+
+/*
+{
+  "責務": { "result_make": "領域へ payload の bit を複製してから、tag を書く（Ok と Err の共通処理）" },
+  "引数": { "block": "領域", "layout": "配置", "value": "値の位置", "size": "複製する大きさ", "tag": "書く tag" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "block": "payload と tag を書く" }
+}
+*/
+static FcResultStatus result_make(void *block, FcResultLayout layout, const void *value, uint64_t size,
+    unsigned char tag)
+{
+    if (block == NULL || value == NULL || !result_layout_valid(layout)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    /* 複製の大きさは layout の検査で size_t に収まる範囲（総量が uint64 内）だが、32bit では念のため確かめる */
+    if (size > (uint64_t)SIZE_MAX) {
+        return FC_RESULT_TOO_LARGE;
+    }
+    memmove((unsigned char *)block + layout.payload_offset, value, (size_t)size);
+    result_tag_write(block, tag);
+    return FC_RESULT_OK;
+}
+
+/*
+{
+  "責務": { "result_access": "有効な側と合う時だけ payload の位置を返す（.value と .error の共通処理）" },
+  "引数": { "block": "領域", "layout": "配置", "want": "読みたい側の tag", "position": "位置の書込み先" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。逆の側は FC_RESULT_WRONG_SIDE。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "position": "成功時だけ書く" }
+}
+*/
+static FcResultStatus result_access(void *block, FcResultLayout layout, unsigned char want, void **position)
+{
+    unsigned char tag;
+
+    if (block == NULL || position == NULL || !result_layout_valid(layout)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    tag = result_tag_read(block);
+    if (tag != RESULT_TAG_OK && tag != RESULT_TAG_ERR) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    if (tag != want) {
+        return FC_RESULT_WRONG_SIDE;
+    }
+    *position = (unsigned char *)block + layout.payload_offset;
+    return FC_RESULT_OK;
+}
+
+/*
+{
+  "責務": { "fc_result_member_from_name": "メンバ名の綴りから Result のメンバを求める" },
+  "処理": ["範囲が source の中に収まらなければ未知とする", "綴りを ok・value・error と長さを揃えて比べる"],
+  "引数": { "source": "綴りを持つソース", "name": "メンバ名の範囲" },
+  "戻り値": [{ "FcResultMember": "対応するメンバ。それ以外と引数不正は FC_RESULT_MEMBER_UNKNOWN" }]
+}
+*/
+FcResultMember fc_result_member_from_name(const FcSource *source, FcSpan name)
+{
+    static const struct {
+        const char *text;
+        FcResultMember member;
+    } names[] = {
+        {"ok", FC_RESULT_MEMBER_OK},
+        {"value", FC_RESULT_MEMBER_VALUE},
+        {"error", FC_RESULT_MEMBER_ERROR}
+    };
+    size_t length;
+    size_t index;
+
+    if (source == NULL || source->data == NULL) {
+        return FC_RESULT_MEMBER_UNKNOWN;
+    }
+    if (name.end.offset < name.start.offset || name.end.offset > source->length) {
+        return FC_RESULT_MEMBER_UNKNOWN;
+    }
+    length = name.end.offset - name.start.offset;
+    for (index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
+        if (strlen(names[index].text) == length
+            && memcmp(source->data + name.start.offset, names[index].text, length) == 0) {
+            return names[index].member;
+        }
+    }
+    return FC_RESULT_MEMBER_UNKNOWN;
+}
+
+/*
+{
+  "責務": { "fc_result_member_type": "Result のメンバの型が bool・T・E のどれかを返す" },
+  "引数": { "member": "メンバ" },
+  "戻り値": [{ "FcResultMemberType": ".ok は bool、.value は T、.error は E、未知は NONE" }]
+}
+*/
+FcResultMemberType fc_result_member_type(FcResultMember member)
+{
+    switch (member) {
+    case FC_RESULT_MEMBER_OK: return FC_RESULT_TYPE_BOOL;
+    case FC_RESULT_MEMBER_VALUE: return FC_RESULT_TYPE_T;
+    case FC_RESULT_MEMBER_ERROR: return FC_RESULT_TYPE_E;
+    default: return FC_RESULT_TYPE_NONE;
+    }
+}
+
+/*
+{
+  "責務": { "fc_result_member_span": "メンバの型が T か E の時に、その型名の範囲を返す" },
+  "引数": { "member": "メンバ", "type": "Result の型", "span": "範囲の書込み先" },
+  "戻り値": [{ "int": ".value か .error なら1。.ok（bool）・未知・span が NULL なら0" }],
+  "副作用": { "span": "戻り値が1の時だけ書く" }
+}
+*/
+int fc_result_member_span(FcResultMember member, FcResultType type, FcSpan *span)
+{
+    FcResultMemberType kind = fc_result_member_type(member);
+
+    if (span == NULL || (kind != FC_RESULT_TYPE_T && kind != FC_RESULT_TYPE_E)) {
+        return 0;
+    }
+    *span = kind == FC_RESULT_TYPE_T ? type.ok : type.err;
+    return 1;
+}
+
+/*
+{
+  "責務": { "fc_result_type_same": "2つの Result の型が同じかを返す。T と E の綴りが順に両方同じなら同じ型" },
+  "引数": { "source": "綴りを持つソース", "left": "一方の型", "right": "他方の型" },
+  "戻り値": [{ "int": "同じ型なら1、違うか引数不正なら0" }]
+}
+*/
+int fc_result_type_same(const FcSource *source, FcResultType left, FcResultType right)
+{
+    if (source == NULL || source->data == NULL) {
+        return 0;
+    }
+    return span_text_same(source, left.ok, right.ok) && span_text_same(source, left.err, right.err);
+}
+
+/*
+{
+  "責務": { "fc_result_type_is_move_only": "Result の型が move-only かを返す。T か E のどちらかが move-only なら move-only" },
+  "引数": { "ok_move_only": "T が move-only なら非0", "err_move_only": "E が move-only なら非0" },
+  "戻り値": [{ "int": "move-only なら1、Copy なら0" }]
+}
+*/
+int fc_result_type_is_move_only(int ok_move_only, int err_move_only)
+{
+    return ok_move_only != 0 || err_move_only != 0;
+}
+
+/*
+{
+  "責務": { "result_align_up": "value を align の倍数へ切り上げる。溢れたら失敗する" },
+  "引数": { "value": "切り上げる値", "align": "2の冪の alignment", "out": "結果の書込み先" },
+  "戻り値": [{ "int": "成功は1、溢れは0" }],
+  "副作用": { "out": "成功時だけ書く" }
+}
+*/
+static int result_align_up(uint64_t value, uint64_t align, uint64_t *out)
+{
+    uint64_t rest = value % align;
+
+    if (rest != 0) {
+        if (value > UINT64_MAX - (align - rest)) {
+            return 0;
+        }
+        value += align - rest;
+    }
+    *out = value;
+    return 1;
+}
+
+/*
+{
+  "責務": { "fc_result_layout_make": "T と E の大きさと alignment から Result の配置を求める" },
+  "処理": [
+    "大きさが0、alignment が0または2の冪でない、出力が NULL なら拒否する",
+    "payload の offset（tag の1 byte を alignment へ切り上げた値）と全体の大きさを、溢れを検査しながら求める"
+  ],
+  "引数": { "ok_size": "T の大きさ", "ok_align": "T の alignment", "err_size": "E の大きさ", "err_align": "E の alignment", "layout": "配置の書込み先" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。不正は FC_RESULT_INVALID_ARGUMENT、溢れは FC_RESULT_TOO_LARGE" }],
+  "副作用": { "layout": "成功時だけ書く" }
+}
+*/
+FcResultStatus fc_result_layout_make(uint64_t ok_size, uint64_t ok_align, uint64_t err_size, uint64_t err_align,
+    FcResultLayout *layout)
+{
+    FcResultLayout made;
+    uint64_t payload;
+    uint64_t end;
+
+    if (layout == NULL || ok_size == 0 || err_size == 0) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    if (ok_align == 0 || (ok_align & (ok_align - 1)) != 0 || err_align == 0 || (err_align & (err_align - 1)) != 0) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    made.align = ok_align > err_align ? ok_align : err_align;
+    made.ok_size = ok_size;
+    made.err_size = err_size;
+    /* tag は1 byte なので、payload は 1 を alignment へ切り上げた offset から始める */
+    if (!result_align_up(1, made.align, &made.payload_offset)) {
+        return FC_RESULT_TOO_LARGE;
+    }
+    payload = ok_size > err_size ? ok_size : err_size;
+    if (payload > UINT64_MAX - made.payload_offset) {
+        return FC_RESULT_TOO_LARGE;
+    }
+    end = made.payload_offset + payload;
+    if (!result_align_up(end, made.align, &made.size)) {
+        return FC_RESULT_TOO_LARGE;
+    }
+    *layout = made;
+    return FC_RESULT_OK;
+}
+
+/*
+{
+  "責務": { "fc_result_make_ok": "領域を Ok の状態にし、値の bit を payload へ複製する" },
+  "引数": { "block": "領域", "layout": "配置", "value": "T の値の位置" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。引数不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "block": "payload を書き、最後に tag を Ok にする。以前の値は drop しない" }
+}
+*/
+FcResultStatus fc_result_make_ok(void *block, FcResultLayout layout, const void *value)
+{
+    return result_make(block, layout, value, layout.ok_size, RESULT_TAG_OK);
+}
+
+/*
+{
+  "責務": { "fc_result_make_err": "領域を Err の状態にし、値の bit を payload へ複製する" },
+  "引数": { "block": "領域", "layout": "配置", "value": "E の値の位置" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。引数不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "block": "payload を書き、最後に tag を Err にする。以前の値は drop しない" }
+}
+*/
+FcResultStatus fc_result_make_err(void *block, FcResultLayout layout, const void *value)
+{
+    return result_make(block, layout, value, layout.err_size, RESULT_TAG_ERR);
+}
+
+/*
+{
+  "責務": { "fc_result_is_ok": "`.ok` を読む。tag が Ok なら1、Err なら0を書く" },
+  "引数": { "block": "Result の領域", "is_ok": "結果の書込み先" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。NULL、tag が0または破損は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "is_ok": "成功時だけ書く" }
+}
+*/
+FcResultStatus fc_result_is_ok(const void *block, int *is_ok)
+{
+    unsigned char tag;
+
+    if (block == NULL || is_ok == NULL) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    tag = result_tag_read(block);
+    if (tag != RESULT_TAG_OK && tag != RESULT_TAG_ERR) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    *is_ok = tag == RESULT_TAG_OK;
+    return FC_RESULT_OK;
+}
+
+/*
+{
+  "責務": { "fc_result_value": "`.value` を読む。Ok の時だけ payload の位置を返す" },
+  "引数": { "block": "Result の領域", "layout": "配置", "position": "位置の書込み先" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。Err なら FC_RESULT_WRONG_SIDE。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "position": "成功時だけ書く" }
+}
+*/
+FcResultStatus fc_result_value(void *block, FcResultLayout layout, void **position)
+{
+    return result_access(block, layout, RESULT_TAG_OK, position);
+}
+
+/*
+{
+  "責務": { "fc_result_error": "`.error` を読む。Err の時だけ payload の位置を返す" },
+  "引数": { "block": "Result の領域", "layout": "配置", "position": "位置の書込み先" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。Ok なら FC_RESULT_WRONG_SIDE。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "position": "成功時だけ書く" }
+}
+*/
+FcResultStatus fc_result_error(void *block, FcResultLayout layout, void **position)
+{
+    return result_access(block, layout, RESULT_TAG_ERR, position);
+}
+
+/*
+{
+  "責務": { "fc_result_drop": "Result を破棄する。有効な側の値だけを drop し、tag を0にする" },
+  "処理": [
+    "block・解放関数が NULL、配置の不整合なら拒否する",
+    "tag が0なら何もしない。破損なら拒否する",
+    "有効な側の drop 関数を1回呼び（NULL なら飛ばす）、その後に tag を0にする"
+  ],
+  "引数": { "block": "領域", "layout": "配置", "ok_drop": "T の drop 関数。NULL 可", "err_drop": "E の drop 関数。NULL 可", "free_fn": "解放の境界" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "block": "tag を0にする", "要素": "有効な側の drop 関数が資源を解放する" }
+}
+*/
+FcResultStatus fc_result_drop(void *block, FcResultLayout layout, FcElementDropFn ok_drop,
+    FcElementDropFn err_drop, FcFreeFn free_fn)
+{
+    unsigned char tag;
+    FcElementDropFn drop_fn;
+
+    if (block == NULL || free_fn == NULL || !result_layout_valid(layout)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    tag = result_tag_read(block);
+    if (tag == RESULT_TAG_EMPTY) {
+        return FC_RESULT_OK;
+    }
+    if (tag != RESULT_TAG_OK && tag != RESULT_TAG_ERR) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    drop_fn = tag == RESULT_TAG_OK ? ok_drop : err_drop;
+    /* drop 関数が同じ領域を再び drop しても二重にならないよう、呼ぶ前に tag を0にする */
+    result_tag_write(block, RESULT_TAG_EMPTY);
+    if (drop_fn != NULL) {
+        drop_fn((unsigned char *)block + layout.payload_offset, free_fn);
+    }
+    return FC_RESULT_OK;
+}
+
+/*
+{
+  "責務": { "fc_result_move": "Result の所有を移動元から移動先へ移し、移動元の tag を0にする" },
+  "処理": [
+    "NULL、同じ領域、配置の不整合、移動元の tag が Ok・Err でない、移動先の tag が0でない、のどれかなら拒否する",
+    "layout.size byte を複製し、移動元の tag を0にする"
+  ],
+  "引数": { "source": "移動元", "destination": "移動先。tag が0であること", "layout": "配置" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "source": "成功時に tag を0にする。失敗時は変えない", "destination": "成功時に値を書く" }
+}
+*/
+FcResultStatus fc_result_move(void *source, void *destination, FcResultLayout layout)
+{
+    unsigned char tag;
+
+    if (source == NULL || destination == NULL || source == destination || !result_layout_valid(layout)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    tag = result_tag_read(source);
+    if (tag != RESULT_TAG_OK && tag != RESULT_TAG_ERR) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    if (result_tag_read(destination) != RESULT_TAG_EMPTY) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    if (layout.size > (uint64_t)SIZE_MAX) {
+        return FC_RESULT_TOO_LARGE;
+    }
+    /* 領域が部分的に重なる場合も壊さないよう memmove を使う */
+    memmove(destination, source, (size_t)layout.size);
+    result_tag_write(source, RESULT_TAG_EMPTY);
+    return FC_RESULT_OK;
+}
