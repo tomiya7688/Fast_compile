@@ -1355,3 +1355,102 @@ FcArrayStatus fc_array_relocate(FcArrayValue *value, FcArrayElement element, voi
     }
     return FC_ARRAY_OK;
 }
+
+/* 空の array<T> から作る slice の data に使う、読み書きしない non-null の番兵 */
+static const char fc_slice_sentinel = 0;
+
+/*
+{ "責務": { "fc_slice_make": "data と length から slice を作る。data は NULL にしない（types.h に詳細）" }, "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK、不正は FC_SLICE_INVALID_ARGUMENT" }] }
+*/
+FcSliceStatus fc_slice_make(const void *data, uint64_t length, FcSliceValue *out)
+{
+    if (data == NULL || out == NULL) {
+        return FC_SLICE_INVALID_ARGUMENT;
+    }
+    out->data = data;
+    out->length = length;
+    return FC_SLICE_OK;
+}
+
+/*
+{ "責務": { "fc_slice_from_array": "array<T> の要素を借りる slice を作る。空の状態は番兵と長さ0にする" }, "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK、不正は FC_SLICE_INVALID_ARGUMENT" }] }
+*/
+FcSliceStatus fc_slice_from_array(const FcArrayValue *array, FcSliceValue *out)
+{
+    if (array == NULL || out == NULL) {
+        return FC_SLICE_INVALID_ARGUMENT;
+    }
+    if (array->data == NULL) {
+        /* 空の状態は何も所有しないので、長さ0と番兵の data にする */
+        out->data = &fc_slice_sentinel;
+        out->length = 0;
+        return FC_SLICE_OK;
+    }
+    return fc_slice_make(array->data, array->length, out);
+}
+
+/*
+{ "責務": { "fc_slice_length": "slice の長さを返す。NULL は0" }, "戻り値": [{ "uint64_t": "長さ" }] }
+*/
+uint64_t fc_slice_length(const FcSliceValue *slice)
+{
+    return slice == NULL ? 0 : slice->length;
+}
+
+/*
+{ "責務": { "fc_slice_index": "添字を実行時に検査し、範囲内なら要素の位置を書く" }, "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK、範囲外は FC_SLICE_INDEX_OUT_OF_RANGE、不正は FC_SLICE_INVALID_ARGUMENT" }], "副作用": { "element": "成功時だけ書く" } }
+*/
+FcSliceStatus fc_slice_index(const FcSliceValue *slice, uint64_t index, uint64_t element_size,
+    const void **element)
+{
+    if (slice == NULL || element == NULL || element_size == 0 || slice->data == NULL) {
+        return FC_SLICE_INVALID_ARGUMENT;
+    }
+    if (index >= slice->length) {
+        return FC_SLICE_INDEX_OUT_OF_RANGE;
+    }
+    /* 位置の計算が uint64 と size_t を超える時は、範囲外の読み出しを避けるため拒否する */
+    if (index > UINT64_MAX / element_size || index * element_size > (uint64_t)SIZE_MAX) {
+        return FC_SLICE_INVALID_ARGUMENT;
+    }
+    *element = (const char *)slice->data + (size_t)(index * element_size);
+    return FC_SLICE_OK;
+}
+
+/*
+{ "責務": { "fc_slice_equal": "長さ→要素の順で構造比較し、最初の不一致で止める" }, "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK、不正は FC_SLICE_INVALID_ARGUMENT" }], "副作用": { "equal": "成功時だけ書く" } }
+*/
+FcSliceStatus fc_slice_equal(const FcSliceValue *left, const FcSliceValue *right, uint64_t element_size,
+    FcElementEqualFn equal_fn, int *equal)
+{
+    uint64_t i;
+
+    if (left == NULL || right == NULL || equal_fn == NULL || equal == NULL || element_size == 0
+        || left->data == NULL || right->data == NULL) {
+        return FC_SLICE_INVALID_ARGUMENT;
+    }
+    /* 長さが違えば、要素を見ずに不一致 */
+    if (left->length != right->length) {
+        *equal = 0;
+        return FC_SLICE_OK;
+    }
+    for (i = 0; i < left->length; i++) {
+        const void *l = NULL;
+        const void *r = NULL;
+        FcSliceStatus status = fc_slice_index(left, i, element_size, &l);
+
+        if (status == FC_SLICE_OK) {
+            status = fc_slice_index(right, i, element_size, &r);
+        }
+        if (status != FC_SLICE_OK) {
+            return FC_SLICE_INVALID_ARGUMENT;
+        }
+        /* 最初の不一致で止める */
+        if (!equal_fn(l, r)) {
+            *equal = 0;
+            return FC_SLICE_OK;
+        }
+    }
+    *equal = 1;
+    return FC_SLICE_OK;
+}

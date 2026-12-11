@@ -1452,6 +1452,155 @@ static int test_array_element_size_mismatch(void)
     return 0;
 }
 
+static uint64_t slice_eq_calls = 0;
+
+/*
+{
+  "責務": { "int_equal_counting": "int 要素の比較関数。呼ばれた回数を数える" },
+  "引数": { "left": "左の要素", "right": "右の要素" },
+  "戻り値": [{ "int": "等しければ1、違えば0" }],
+  "副作用": { "slice_eq_calls": "呼ばれるたびに1増える" }
+}
+*/
+static int int_equal_counting(const void *left, const void *right)
+{
+    slice_eq_calls += 1;
+    return *(const int *)left == *(const int *)right;
+}
+
+/*
+{
+  "責務": { "test_slice_make_and_index": "slice の作成（non-null）と、範囲内・範囲外・空の添字を検査する" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_slice_make_and_index(void)
+{
+    int values[3] = { 10, 20, 30 };
+    FcSliceValue slice;
+    const void *element = NULL;
+    FcArrayValue empty;
+    FcArrayValue owned;
+
+    /* non-null の規則: data が NULL なら長さ0でも拒否する */
+    CHECK(fc_slice_make(NULL, 0, &slice) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_make(values, 3, NULL) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_make(values, 3, &slice) == FC_SLICE_OK);
+    CHECK(fc_slice_length(&slice) == 3);
+    CHECK(fc_slice_length(NULL) == 0);
+
+    /* 範囲内（先頭・末尾）は要素の位置を返す */
+    CHECK(fc_slice_index(&slice, 0, sizeof(int), &element) == FC_SLICE_OK);
+    CHECK(element == &values[0]);
+    CHECK(fc_slice_index(&slice, 2, sizeof(int), &element) == FC_SLICE_OK);
+    CHECK(element == &values[2]);
+
+    /* 範囲外は拒否し、結果を書かない */
+    element = NULL;
+    CHECK(fc_slice_index(&slice, 3, sizeof(int), &element) == FC_SLICE_INDEX_OUT_OF_RANGE);
+    CHECK(fc_slice_index(&slice, UINT64_MAX, sizeof(int), &element) == FC_SLICE_INDEX_OUT_OF_RANGE);
+    CHECK(element == NULL);
+
+    /* 要素の大きさ0・NULL の引数は引数の誤り */
+    CHECK(fc_slice_index(&slice, 0, 0, &element) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_index(NULL, 0, sizeof(int), &element) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_index(&slice, 0, sizeof(int), NULL) == FC_SLICE_INVALID_ARGUMENT);
+    /* 添字×要素の大きさが uint64 を超えるなら引数の誤り */
+    {
+        FcSliceValue huge;
+
+        CHECK(fc_slice_make(values, UINT64_MAX, &huge) == FC_SLICE_OK);
+        CHECK(fc_slice_index(&huge, UINT64_MAX - 1, 16, &element) == FC_SLICE_INVALID_ARGUMENT);
+    }
+
+    /* 空の array<T> からの slice: non-null で長さ0、どの添字も範囲外 */
+    CHECK(fc_array_make_empty(&empty) == FC_ARRAY_OK);
+    CHECK(fc_slice_from_array(&empty, &slice) == FC_SLICE_OK);
+    CHECK(fc_slice_length(&slice) == 0);
+    CHECK(fc_slice_index(&slice, 0, sizeof(int), &element) == FC_SLICE_INDEX_OUT_OF_RANGE);
+    /* 長さ0で buffer を持つ array<T> も長さ0の slice になる */
+    CHECK(fc_array_make_owned(values, 0, 3, sizeof(int), &owned) == FC_ARRAY_OK);
+    CHECK(fc_slice_from_array(&owned, &slice) == FC_SLICE_OK);
+    CHECK(fc_slice_length(&slice) == 0);
+    /* 長さ3の array<T> は、その要素を借りる */
+    CHECK(fc_array_make_owned(values, 3, 3, sizeof(int), &owned) == FC_ARRAY_OK);
+    CHECK(fc_slice_from_array(&owned, &slice) == FC_SLICE_OK);
+    CHECK(fc_slice_index(&slice, 1, sizeof(int), &element) == FC_SLICE_OK);
+    CHECK(*(const int *)element == 20);
+    CHECK(fc_slice_from_array(NULL, &slice) == FC_SLICE_INVALID_ARGUMENT);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_slice_equal": "配列の構造比較（長さ→要素の順）と early exit を検査する" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_slice_equal(void)
+{
+    int a[3] = { 1, 2, 3 };
+    int b[3] = { 1, 2, 3 };
+    int c[3] = { 1, 9, 3 };
+    int d[3] = { 9, 2, 3 };
+    int e[2] = { 1, 2 };
+    int zero_a[1] = { 0 };
+    int zero_b[1] = { 0 };
+    FcSliceValue sa, sb, sc, sd, se, empty_a, empty_b;
+    int equal = -1;
+
+    CHECK(fc_slice_make(a, 3, &sa) == FC_SLICE_OK);
+    CHECK(fc_slice_make(b, 3, &sb) == FC_SLICE_OK);
+    CHECK(fc_slice_make(c, 3, &sc) == FC_SLICE_OK);
+    CHECK(fc_slice_make(d, 3, &sd) == FC_SLICE_OK);
+    CHECK(fc_slice_make(e, 2, &se) == FC_SLICE_OK);
+    CHECK(fc_slice_make(zero_a, 0, &empty_a) == FC_SLICE_OK);
+    CHECK(fc_slice_make(zero_b, 0, &empty_b) == FC_SLICE_OK);
+
+    /* 全要素が等しければ等しい。比較は長さの回数だけ */
+    slice_eq_calls = 0;
+    CHECK(fc_slice_equal(&sa, &sb, sizeof(int), int_equal_counting, &equal) == FC_SLICE_OK);
+    CHECK(equal == 1);
+    CHECK(slice_eq_calls == 3);
+
+    /* 長さが違えば、要素を比べずに不一致 */
+    slice_eq_calls = 0;
+    CHECK(fc_slice_equal(&sa, &se, sizeof(int), int_equal_counting, &equal) == FC_SLICE_OK);
+    CHECK(equal == 0);
+    CHECK(slice_eq_calls == 0);
+
+    /* 先頭が違えば1回で止まる */
+    slice_eq_calls = 0;
+    CHECK(fc_slice_equal(&sa, &sd, sizeof(int), int_equal_counting, &equal) == FC_SLICE_OK);
+    CHECK(equal == 0);
+    CHECK(slice_eq_calls == 1);
+
+    /* 途中が違えば、その要素までで止まる（要素の順） */
+    slice_eq_calls = 0;
+    CHECK(fc_slice_equal(&sa, &sc, sizeof(int), int_equal_counting, &equal) == FC_SLICE_OK);
+    CHECK(equal == 0);
+    CHECK(slice_eq_calls == 2);
+
+    /* 空同士は等しく、比較関数は呼ばれない */
+    slice_eq_calls = 0;
+    CHECK(fc_slice_equal(&empty_a, &empty_b, sizeof(int), int_equal_counting, &equal) == FC_SLICE_OK);
+    CHECK(equal == 1);
+    CHECK(slice_eq_calls == 0);
+    /* 空と空でないものは不一致 */
+    CHECK(fc_slice_equal(&empty_a, &sa, sizeof(int), int_equal_counting, &equal) == FC_SLICE_OK);
+    CHECK(equal == 0);
+
+    /* 引数の誤り: NULL・比較関数なし・要素の大きさ0。結果は書かない */
+    equal = -1;
+    CHECK(fc_slice_equal(NULL, &sb, sizeof(int), int_equal_counting, &equal) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_equal(&sa, NULL, sizeof(int), int_equal_counting, &equal) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_equal(&sa, &sb, sizeof(int), NULL, &equal) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_equal(&sa, &sb, 0, int_equal_counting, &equal) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(fc_slice_equal(&sa, &sb, sizeof(int), int_equal_counting, NULL) == FC_SLICE_INVALID_ARGUMENT);
+    CHECK(equal == -1);
+    return 0;
+}
+
 int main(void)
 {
     if (test_array_type_identity() != 0) {
@@ -1560,6 +1709,12 @@ int main(void)
         return 1;
     }
     if (test_array_element_size_mismatch() != 0) {
+        return 1;
+    }
+    if (test_slice_make_and_index() != 0) {
+        return 1;
+    }
+    if (test_slice_equal() != 0) {
         return 1;
     }
     puts("test_types: OK");

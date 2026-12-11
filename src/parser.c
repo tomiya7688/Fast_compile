@@ -271,7 +271,47 @@ static FcAstNode *parse_array_type(Parser *p)
 
 /*
 {
-  "責務": { "parse_type": "型を読む。`&T` は借用の型として BORROW_TYPE にし、子に T の TYPE_REF を置く。`[T; N]` は parse_array_type に任せる。それ以外は型名を読む" },
+  "責務": { "parse_slice_type": "slice の要素の型 `[T]` を読み、SLICE_TYPE にする。子は要素の TYPE_REF 1つ" },
+  "処理": ["先頭の `[` を読み、要素の型名を parse_type_name で読む", "`]` を読み、範囲を [ から ] の終わりまでにして SLICE_TYPE を作る"],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "SLICE_TYPEノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "閉じ括弧の欠落": "要素の後ろに ']' が無ければ `slice の型を閉じる ']' が必要です`" },
+  "補足": ["要素は型名1つだけで、`&T` や入れ子は parse_type_name が拒否する", "`&` の後ろでだけ呼ぶ（`[T]` 単独は配列の長さの欠落として拒否される）"]
+}
+*/
+static FcAstNode *parse_slice_type(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcAstNode *element;
+    FcAstNode *node;
+
+    advance(p); /* [ */
+    element = parse_type_name(p);
+    if (element == NULL) {
+        return NULL;
+    }
+    span.end = p->current.span.end;
+    if (!expect(p, FC_TOKEN_RBRACKET, "slice の型を閉じる ']' が必要です")) {
+        fc_ast_free(element);
+        return NULL;
+    }
+    node = new_node(p, FC_AST_SLICE_TYPE, span);
+    if (node == NULL) {
+        fc_ast_free(element);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、失敗時は親だけを解放する */
+    if (add_child(p, node, element) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_type": "型を読む。`&T` は借用の型として BORROW_TYPE にし、子に T の TYPE_REF を置く（`&[T]` は子が SLICE_TYPE）。`[T; N]` は parse_array_type に任せる。それ以外は型名を読む" },
   "処理": [
     "先頭が [ なら parse_array_type で固定長配列の型を読む",
     "先頭が & でなければ、parse_type_name で型名を読む",
@@ -298,7 +338,8 @@ static FcAstNode *parse_type(Parser *p)
         return parse_type_name(p);
     }
     advance(p);
-    inner = parse_type_name(p);
+    /* &[T] は借用 slice。要素の型を SLICE_TYPE として読む */
+    inner = p->current.kind == FC_TOKEN_LBRACKET ? parse_slice_type(p) : parse_type_name(p);
     if (inner == NULL) {
         return NULL;
     }

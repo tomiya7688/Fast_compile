@@ -901,6 +901,68 @@ static int test_array_params(void)
 
 /*
 {
+  "責務": { "test_slice_params": "借用 slice &[T] の名前検査（添字・escape の拒否・呼び出しの照合）を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_slice_params(void)
+{
+    /* 添字は定数でなくても通る（実行時に検査する）。範囲内の定数も通る */
+    CHECK(expect_ok("fn f(s: &[int]) -> int { return s[0]; }") == 0);
+    CHECK(expect_ok("fn f(s: &[int], i: int) -> int { return s[i]; }") == 0);
+    /* 配列を借りて渡す。slice の名前は、そのまま別の slice の引数へ渡せる */
+    CHECK(expect_ok("fn g(s: &[int]) -> int { return s[0]; } fn f(a: [int; 3]) -> int { return g(&a); }") == 0);
+    CHECK(expect_ok("fn g(s: &[int]) -> int { return s[0]; } fn f(s: &[int]) -> int { return g(s); }") == 0);
+    /* move-only の配列でも借りて渡せる */
+    CHECK(expect_ok("fn g(s: &[string]) -> int { return 0; } fn f(a: [string; 2]) -> int { return g(&a); }") == 0);
+
+    /* 負の定数の添字は拒否する */
+    CHECK(expect_error("fn f(s: &[int]) -> int { return s[-1]; }", FC_SCOPE_OUT_OF_RANGE,
+        "添字が配列の長さの範囲外です", 1, 35) == 0);
+    /* 添字が整数でなければ拒否する */
+    CHECK(expect_error("fn f(s: &[int]) -> int { return s[true]; }", FC_SCOPE_TYPE_MISMATCH,
+        "添字は整数です", 1, 35) == 0);
+    /* move-only の要素は値として読めない */
+    CHECK(expect_error("fn f(s: &[string]) -> int { return s[0]; }", FC_SCOPE_MOVE_INVALID,
+        "move-only の要素は値として使えません", 1, 36) == 0);
+
+    /* slice の返却は、型の位置と値の位置のどちらでも拒否する */
+    CHECK(expect_error("fn f(s: &[int]) -> &[int] { return s; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 20) == 0);
+    CHECK(expect_error("fn f(s: &[int]) -> int { return s; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 33) == 0);
+    /* 変数・field・グローバルへの保存は拒否する */
+    CHECK(expect_error("fn f(s: &[int]) { var t: &[int] = s; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 26) == 0);
+    CHECK(expect_error("struct S { s: &[int]; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用型は戻り値・変数・field・グローバルの型に書けません", 1, 15) == 0);
+    CHECK(expect_error("fn f(s: &[int]) { const t = s; }", FC_SCOPE_BORROW_ESCAPE,
+        "借用は変数・代入・return・field・グローバルに保存できません", 1, 29) == 0);
+    /* メソッドの引数には書けない（借用と同じ） */
+    CHECK(expect_error("struct P { x: int; } fn P.m(s: &[int]) { }", FC_SCOPE_BORROW_INVALID,
+        "メソッドの引数に借用は使えません", 1, 32) == 0);
+
+    /* 要素の型が違う配列・slice は渡せない */
+    CHECK(expect_error("fn g(s: &[int]) -> int { return 0; } fn f(a: [byte; 3]) -> int { return g(&a); }",
+        FC_SCOPE_TYPE_MISMATCH, "&[T] の引数には、同じ要素の型の配列か slice を渡してください", 1, 75) == 0);
+    /* 配列でも slice でもない値は渡せない */
+    CHECK(expect_error("fn g(s: &[int]) -> int { return 0; } fn f(x: int) -> int { return g(&x); }",
+        FC_SCOPE_TYPE_MISMATCH, "&[T] の引数には、同じ要素の型の配列か slice を渡してください", 1, 69) == 0);
+    /* slice を &T の引数へは渡せない */
+    CHECK(expect_error("fn g(n: &int) {} fn f(s: &[int]) { g(s); }", FC_SCOPE_TYPE_MISMATCH,
+        "引数の型が宣言の型と一致しません", 1, 38) == 0);
+    /* 値の引数に slice は渡せない */
+    CHECK(expect_error("fn g(a: [int; 3]) -> int { return 0; } fn f(s: &[int]) -> int { return g(s); }",
+        FC_SCOPE_BORROW_INVALID, "借用は &T の引数にだけ渡せます", 1, 74) == 0);
+    /* slice の要素は void にできず、未定義の型も拒否する */
+    CHECK(expect_error("fn f(s: &[void]) -> int { return 0; }", FC_SCOPE_TYPE_MISMATCH,
+        "配列の要素に void は書けません", 1, 11) == 0);
+    CHECK(expect_error("fn f(s: &[Foo]) -> int { return 0; }", FC_SCOPE_UNDEFINED, "未定義の名前です", 1, 11) == 0);
+    return 0;
+}
+
+/*
+{
   "責務": { "test_array_declarations": "固定長配列の型を書ける位置（引数だけ）と、長さ・要素の型の検査を確かめる" },
   "戻り値": [{ "int": "成功は0、失敗は1" }]
 }
@@ -926,6 +988,9 @@ static int test_array_declarations(void)
 int main(void)
 {
     if (test_array_params() != 0) {
+        return 1;
+    }
+    if (test_slice_params() != 0) {
         return 1;
     }
     if (test_array_declarations() != 0) {

@@ -75,7 +75,8 @@ typedef enum {
     "is_move_only": "値が move-only（所有値）なら1。注釈の型が string や move-only の field を持つ struct の時、または move で移動した値から初期化された時に1。値の名前の暗黙の使用を拒否する。借用（is_borrow）は0。それ以外は0",
     "has_array_type": "引数の型が固定長配列 [T; N] なら1。`a[i]` の添字の検査と、呼び出しの同一性の検査に使う。それ以外は0",
     "array_length": "has_array_type が1のときの長さ N。それ以外は0",
-    "array_element": "has_array_type が1のときの要素の型名（TYPE_REF）の範囲。借用であり所有しない",
+    "array_element": "has_array_type または has_slice_type が1のときの要素の型名（TYPE_REF）の範囲。借用であり所有しない",
+    "has_slice_type": "引数の型が借用 slice &[T] なら1（is_borrow も1）。`s[i]` の検査と、呼び出しの照合に使う。それ以外は0",
     "is_borrow": "引数の型が借用 &T なら1。読み取りの位置（`.` の受け手と &名前 の引数）だけに使え、値としての使用・代入・move は拒否する。借用は所有しないので is_move_only は0。それ以外は0",
     "moved": "値が move 済みなら1。使用を拒否する。再代入で0に戻す。分岐と繰り返しの合流で、検査の途中だけ変わる",
     "loop_nest": "宣言された時のループの入れ子の深さ。宣言の後により深いループの中で move されたら、外側の値の移動として拒否する"
@@ -92,6 +93,7 @@ typedef struct {
     FcSpan struct_type;
     int is_move_only;
     int has_array_type;
+    int has_slice_type;
     uint64_t array_length;
     FcSpan array_element;
     int is_borrow;

@@ -156,6 +156,7 @@ typedef struct {
 }
 */
 static int type_is_move_only(Checker *checker, FcSpan name);
+static FcScopeStatus resolve_call_arg_base(Checker *checker, const FcAstNode *arg, const FcAstNode *param);
 
 /*
 {
@@ -332,6 +333,7 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 #define MESSAGE_ARRAY_ELEMENT_VOID "配列の要素に void は書けません"
 
 /* 配列の引数に、同じ型の配列の名前以外を渡した時の説明文。位置は引数 */
+#define MESSAGE_SLICE_ARG "&[T] の引数には、同じ要素の型の配列か slice を渡してください"
 #define MESSAGE_ARRAY_ARG "配列の引数には、同じ型の配列の名前だけを渡せます"
 
 /* 添字の対象が配列型の引数の名前でない時の説明文。位置は対象 */
@@ -990,7 +992,7 @@ static FcTypeKind declared_return_type(const Checker *checker, const FcAstNode *
 
 /*
 {
-  "責務": { "param_type_node": "引数の型の節（TYPE_REF または固定長配列の ARRAY_TYPE）を返す。借用の型 &T なら、その中の型の節を返す" },
+  "責務": { "param_type_node": "引数の型の節（TYPE_REF・固定長配列の ARRAY_TYPE・借用 slice の SLICE_TYPE）を返す。借用の型 &T なら、その中の型の節を返す" },
   "処理": [
     "子が2つでなければNULLを返す",
     "2番目の子が BORROW_TYPE なら、その子（TYPE_REF）を型名とする",
@@ -1011,7 +1013,8 @@ static const FcAstNode *param_type_node(const FcAstNode *param)
     if (type->kind == FC_AST_BORROW_TYPE) {
         type = type->child_count == 1 ? type->children[0] : NULL;
     }
-    if (type == NULL || (type->kind != FC_AST_TYPE_REF && type->kind != FC_AST_ARRAY_TYPE)) {
+    if (type == NULL
+        || (type->kind != FC_AST_TYPE_REF && type->kind != FC_AST_ARRAY_TYPE && type->kind != FC_AST_SLICE_TYPE)) {
         return NULL;
     }
     return type;
@@ -1091,7 +1094,7 @@ static FcTypeKind param_type(const Checker *checker, const FcAstNode *param)
     const FcAstNode *type = param_type_node(param);
 
     /* 固定長配列の型は名前の型ではないので、FC_TYPE_NONE として扱う（要素の情報は symbol に別に書く） */
-    if (type == NULL || type->kind == FC_AST_ARRAY_TYPE) {
+    if (type == NULL || type->kind == FC_AST_ARRAY_TYPE || type->kind == FC_AST_SLICE_TYPE) {
         return FC_TYPE_NONE;
     }
     return fc_type_from_name(checker->source, type->span);
@@ -1195,6 +1198,10 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
         symbol->is_borrow = param_is_borrow(param);
         if (type != NULL && type->kind == FC_AST_ARRAY_TYPE) {
             record_array_type(checker, type, symbol);
+        } else if (type != NULL && type->kind == FC_AST_SLICE_TYPE) {
+            /* 借用 slice は所有しないので move-only にしない。要素の綴りだけ記録する */
+            symbol->has_slice_type = 1;
+            symbol->array_element = type->children[0]->span;
         } else if (type != NULL) {
             record_struct_type(checker, type, symbol);
             /* 借用は所有しないので、move-only の型でも move-only にしない */
@@ -1239,6 +1246,26 @@ static FcScopeStatus check_array_type(Checker *checker, const FcAstNode *type)
 
 /*
 {
+  "責務": { "check_slice_type": "引数の借用 slice &[T] の要素の型を検査する" },
+  "処理": ["要素の型が void なら要素の位置で拒否する", "それ以外は check_field_type と同じ規則で検査する（組み込み・string・型の宣言・未定義）"],
+  "引数": { "checker": "検査の状態", "type": "SLICE_TYPE ノード。子は要素の TYPE_REF" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。void は FC_SCOPE_TYPE_MISMATCH、未定義の要素は FC_SCOPE_UNDEFINED" }],
+  "副作用": { "diagnostic": "拒否する時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_slice_type(Checker *checker, const FcAstNode *type)
+{
+    const FcAstNode *element = type->children[0];
+
+    if (fc_type_from_name(checker->source, element->span) == FC_TYPE_VOID) {
+        set_diagnostic(checker, element->span, MESSAGE_ARRAY_ELEMENT_VOID);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return check_field_type(checker, element);
+}
+
+/*
+{
   "責務": { "check_param_type":"引数の型に void を書いていないかを検査する。void は引数なしの明示専用で、引数の型には置けない" },
   "処理": ["PARAMの型が void なら、型名の位置で拒否する"],
   "引数": {
@@ -1255,6 +1282,9 @@ static FcScopeStatus check_param_type(Checker *checker, const FcAstNode *param)
 
     if (type != NULL && type->kind == FC_AST_ARRAY_TYPE) {
         return check_array_type(checker, type);
+    }
+    if (type != NULL && type->kind == FC_AST_SLICE_TYPE) {
+        return check_slice_type(checker, type);
     }
     if (param_type(checker, param) == FC_TYPE_VOID) {
         set_diagnostic(checker, param_type_node(param)->span, MESSAGE_VOID_PARAM);
@@ -2446,6 +2476,28 @@ static FcScopeStatus resolve_array_arg(Checker *checker, const FcAstNode *arg, c
 
 /*
 {
+  "責務": { "check_slice_arg": "&[T] の引数に渡した名前が、要素の綴りが同じ固定長配列か slice かを調べる" },
+  "処理": ["借用の式なら中の名前を、借用の名前ならその名前を対象にする", "対象の記録が配列か slice で、要素の綴りが T と同じなら成功とする"],
+  "引数": { "checker": "検査の状態", "arg": "引数の式（検査済み）", "type": "引数の SLICE_TYPE ノード" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。要素の不一致・配列でも slice でもない値は FC_SCOPE_TYPE_MISMATCH" }],
+  "副作用": { "diagnostic": "拒否する時に引数の位置と説明を書く" }
+}
+*/
+static FcScopeStatus check_slice_arg(Checker *checker, const FcAstNode *arg, const FcAstNode *type)
+{
+    const FcAstNode *name = arg->kind == FC_AST_BORROW ? arg->children[0] : arg;
+    const FcSymbol *symbol = name->kind == FC_AST_IDENT ? fc_scope_lookup(checker->table, checker->source, name->span) : NULL;
+
+    if (symbol == NULL || (!symbol->has_array_type && !symbol->has_slice_type)
+        || !span_same_text(checker->source, symbol->array_element, type->children[0]->span)) {
+        set_diagnostic(checker, arg->span, MESSAGE_SLICE_ARG);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "resolve_call_arg": "関数呼び出しの1つの引数を検査する。借用の引数は &名前 か借用の名前だけを受け入れ、値の引数には借用を渡さない" },
   "処理": [
     "引数が BORROW なら、対応する引数が借用の型のときだけ resolve_borrow_operand で検査し、それ以外は値の引数への借用として拒否する",
@@ -2463,6 +2515,35 @@ static FcScopeStatus resolve_array_arg(Checker *checker, const FcAstNode *arg, c
 }
 */
 static FcScopeStatus resolve_call_arg(Checker *checker, const FcAstNode *arg, const FcAstNode *param)
+{
+    FcScopeStatus status = resolve_call_arg_base(checker, arg, param);
+    const FcAstNode *type = param == NULL ? NULL : param_type_node(param);
+
+    if (status == FC_SCOPE_OK && type != NULL && type->kind == FC_AST_SLICE_TYPE) {
+        return check_slice_arg(checker, arg, type);
+    }
+    /* slice を &T（T の単体）の引数へ渡すのは、型が違うので拒否する */
+    if (status == FC_SCOPE_OK && type != NULL && type->kind == FC_AST_TYPE_REF && param_is_borrow(param)) {
+        const FcAstNode *name = arg->kind == FC_AST_BORROW ? arg->children[0] : arg;
+        const FcSymbol *symbol = name->kind == FC_AST_IDENT ? fc_scope_lookup(checker->table, checker->source, name->span) : NULL;
+
+        if (symbol != NULL && symbol->has_slice_type) {
+            set_diagnostic(checker, arg->span, MESSAGE_ARGUMENT_TYPE);
+            return FC_SCOPE_TYPE_MISMATCH;
+        }
+    }
+    return status;
+}
+
+/*
+{
+  "責務": { "resolve_call_arg_base": "関数呼び出しの1つの引数を、借用・配列の規則で検査する（slice の要素の照合は resolve_call_arg が加える）" },
+  "引数": { "checker": "検査の状態", "arg": "引数の式のノード", "param": "対応する引数の PARAM。無ければ NULL" },
+  "戻り値": [{ "FcScopeStatus": "resolve_call_arg と同じ" }],
+  "副作用": { "diagnostic": "拒否した時に位置と説明を書く" }
+}
+*/
+static FcScopeStatus resolve_call_arg_base(Checker *checker, const FcAstNode *arg, const FcAstNode *param)
 {
     int borrow_param = param != NULL && param_is_borrow(param);
     const FcAstNode *type = param == NULL ? NULL : param_type_node(param);
@@ -2622,7 +2703,7 @@ static FcScopeStatus resolve_index(Checker *checker, const FcAstNode *node)
         return status;
     }
     symbol = fc_scope_lookup(checker->table, checker->source, base->span);
-    if (symbol == NULL || !symbol->has_array_type) {
+    if (symbol == NULL || (!symbol->has_array_type && !symbol->has_slice_type)) {
         set_diagnostic(checker, base->span, MESSAGE_INDEX_TARGET);
         return FC_SCOPE_TYPE_MISMATCH;
     }
@@ -2636,7 +2717,12 @@ static FcScopeStatus resolve_index(Checker *checker, const FcAstNode *node)
         return FC_SCOPE_TYPE_MISMATCH;
     }
     /* 添字は定数で、かつ 0 以上 N 未満でなければならない。範囲を検査できない添字は拒否する */
-    index_status = fc_check_array_index(checker->source, index, symbol->array_length, &diagnostic);
+    /* slice の長さは実行時にしか分からない。負の定数だけを拒否し、定数でない添字は実行時の検査に任せる */
+    index_status = fc_check_array_index(checker->source, index,
+        symbol->has_slice_type ? UINT64_MAX : symbol->array_length, &diagnostic);
+    if (index_status == FC_TYPE_INVALID_ARGUMENT && symbol->has_slice_type) {
+        index_status = FC_TYPE_OK;
+    }
     if (index_status == FC_TYPE_INVALID_ARGUMENT) {
         set_diagnostic(checker, index->span, MESSAGE_INDEX_CONSTANT);
         return FC_SCOPE_OUT_OF_RANGE;
@@ -2645,8 +2731,8 @@ static FcScopeStatus resolve_index(Checker *checker, const FcAstNode *node)
         set_diagnostic(checker, index->span, MESSAGE_INDEX_RANGE);
         return FC_SCOPE_OUT_OF_RANGE;
     }
-    /* 要素が move-only の配列は、配列の記録も move-only なので、要素の値を読むのを拒否する */
-    if (symbol->is_move_only) {
+    /* 要素が move-only の配列は、配列の記録も move-only なので、要素の値を読むのを拒否する。slice は要素の型で決める */
+    if (symbol->is_move_only || (symbol->has_slice_type && type_is_move_only(checker, symbol->array_element))) {
         set_diagnostic(checker, node->span, MESSAGE_INDEX_MOVE);
         return FC_SCOPE_MOVE_INVALID;
     }
@@ -3883,6 +3969,7 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     table->symbols[table->symbol_count].has_struct_type = 0;
     table->symbols[table->symbol_count].is_move_only = 0;
     table->symbols[table->symbol_count].has_array_type = 0;
+    table->symbols[table->symbol_count].has_slice_type = 0;
     table->symbols[table->symbol_count].array_length = 0;
     table->symbols[table->symbol_count].moved = 0;
     table->symbols[table->symbol_count].loop_nest = 0;

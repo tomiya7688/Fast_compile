@@ -633,6 +633,36 @@ static int test_borrow_syntax(void)
 
 /*
 {
+  "責務": { "test_slice_syntax": "借用 slice の型 &[T] の構文を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_slice_syntax(void)
+{
+    /* &[T] は BORROW_TYPE の子に SLICE_TYPE を置き、その子が要素の TYPE_REF */
+    CHECK(expect_dump("fn f(s: &[int]) { }",
+        "PROGRAM 1:1-1:20\n"
+        "  FUNCTION 1:1-1:20\n"
+        "    IDENT 1:4-1:5\n"
+        "    PARAM 1:6-1:15\n"
+        "      IDENT 1:6-1:7\n"
+        "      BORROW_TYPE 1:9-1:15\n"
+        "        SLICE_TYPE 1:10-1:15\n"
+        "          TYPE_REF 1:11-1:14\n"
+        "    BLOCK 1:17-1:20\n") == 0);
+    /* 要素の型名がなければ拒否する */
+    CHECK(expect_error("fn f(s: &[]) { }", "型が必要です", 1, 11) == 0);
+    /* 閉じ括弧がなければ拒否する */
+    CHECK(expect_error("fn f(s: &[int) { }", "slice の型を閉じる ']' が必要です", 1, 14) == 0);
+    /* 入れ子の slice と借用の要素は拒否する */
+    CHECK(expect_error("fn f(s: &[&int]) { }", "型が必要です", 1, 11) == 0);
+    /* & のない [T] は、長さのない配列として拒否する */
+    CHECK(expect_error("fn f(s: [int]) { }", "配列の長さの前に ';' が必要です", 1, 13) == 0);
+    return 0;
+}
+
+/*
+{
   "責務": { "test_array_syntax": "固定長配列の型 [T; N] と添字 a[i] の構文を確かめる" },
   "戻り値": [{ "int": "成功は0、失敗は1" }]
 }
@@ -675,6 +705,9 @@ static int test_array_syntax(void)
 
 int main(void)
 {
+    if (test_slice_syntax() != 0) {
+        return 1;
+    }
     if (test_array_syntax() != 0) {
         return 1;
     }

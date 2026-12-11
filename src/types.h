@@ -670,4 +670,112 @@ FcArrayStatus fc_array_drop(FcArrayValue *value, FcArrayElement element, FcFreeF
 FcArrayStatus fc_array_relocate(FcArrayValue *value, FcArrayElement element, void *new_data,
     uint64_t new_capacity, FcFreeFn free_fn);
 
+/*
+{
+  "責務": { "FcSliceStatus": "借用 slice &[T] の操作の結果を表す" },
+  "値": {
+    "FC_SLICE_OK": "成功",
+    "FC_SLICE_INVALID_ARGUMENT": "引数が NULL、data が NULL、要素の大きさが0、位置の計算が uint64 を超える、などの不正",
+    "FC_SLICE_INDEX_OUT_OF_RANGE": "添字が長さ以上（空の slice ではどの添字も該当する）"
+  }
+}
+*/
+typedef enum {
+    FC_SLICE_OK = 0,
+    FC_SLICE_INVALID_ARGUMENT,
+    FC_SLICE_INDEX_OUT_OF_RANGE
+} FcSliceStatus;
+
+/*
+{
+  "責務": { "FcSliceValue": "読み取り専用の借用 slice &[T] の値。non-null の data pointer と length だけを持ち、所有しない" },
+  "フィールド": {
+    "data": "要素の先頭。NULL にしない（長さ0でも non-null）",
+    "length": "借りている要素の数"
+  },
+  "補足": ["要素の大きさは値に持たず、添字と比較の呼び出しごとに渡す", "借用なので drop も解放もしない", "変更の手段を持たない"]
+}
+*/
+typedef struct {
+    const void *data;
+    uint64_t length;
+} FcSliceValue;
+
+/*
+{
+  "責務": { "FcElementEqualFn": "要素1組の等価判定の境界。構造比較が要素ごとに呼ぶ" },
+  "引数": { "left": "左の要素の先頭", "right": "右の要素の先頭" },
+  "戻り値": [{ "int": "等しければ非0、違えば0" }]
+}
+*/
+typedef int (*FcElementEqualFn)(const void *left, const void *right);
+
+/*
+{
+  "責務": { "fc_slice_make": "data と length から slice を作る。data は non-null でなければならない" },
+  "処理": ["引数が NULL、または data が NULL なら拒否する（長さ0でも同じ）", "成功したら data と length を書く"],
+  "引数": { "data": "要素の先頭。NULL 不可", "length": "要素の数", "out": "書く先" },
+  "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK。不正は FC_SLICE_INVALID_ARGUMENT" }],
+  "副作用": { "out": "成功時だけ書く" },
+  "補足": ["data の指す範囲が length 個の要素を持つことは呼び出し側の責任"]
+}
+*/
+FcSliceStatus fc_slice_make(const void *data, uint64_t length, FcSliceValue *out);
+
+/*
+{
+  "責務": { "fc_slice_from_array": "array<T> の要素を借りる slice を作る。空の状態（data が NULL）は non-null の番兵を data にして長さ0とする" },
+  "引数": { "array": "借りる元。変更しない", "out": "書く先" },
+  "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK。引数が NULL なら FC_SLICE_INVALID_ARGUMENT" }],
+  "副作用": { "out": "成功時だけ書く" },
+  "補足": ["番兵は読み書きしない（長さ0のため）", "借用の間 array を move・drop・再配置しないことは名前検査と呼び出し側が守る"]
+}
+*/
+FcSliceStatus fc_slice_from_array(const FcArrayValue *array, FcSliceValue *out);
+
+/*
+{
+  "責務": { "fc_slice_length": "slice の長さを返す" },
+  "引数": { "slice": "対象。NULL なら0" },
+  "戻り値": [{ "uint64_t": "長さ" }]
+}
+*/
+uint64_t fc_slice_length(const FcSliceValue *slice);
+
+/*
+{
+  "責務": { "fc_slice_index": "添字の範囲を実行時に検査し、範囲内なら要素の位置を返す" },
+  "処理": [
+    "引数が NULL、または要素の大きさが0なら拒否する",
+    "添字が長さ以上なら範囲外として拒否する",
+    "添字×要素の大きさが uint64 の範囲を超えるなら拒否する",
+    "data から添字×要素の大きさだけ進めた位置を書く"
+  ],
+  "引数": { "slice": "対象", "index": "添字（符号無し）", "element_size": "要素1つの大きさ（1以上）", "element": "要素の位置を書く先" },
+  "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK。範囲外は FC_SLICE_INDEX_OUT_OF_RANGE、不正は FC_SLICE_INVALID_ARGUMENT" }],
+  "副作用": { "element": "成功時だけ書く" },
+  "補足": ["unchecked な添字は存在しない"]
+}
+*/
+FcSliceStatus fc_slice_index(const FcSliceValue *slice, uint64_t index, uint64_t element_size,
+    const void **element);
+
+/*
+{
+  "責務": { "fc_slice_equal": "2つの配列（slice）を、長さと要素の順で構造比較する" },
+  "処理": [
+    "引数が NULL、比較関数が NULL、要素の大きさが0なら拒否する",
+    "長さが違えば、比較関数を呼ばずに不一致とする",
+    "添字0から順に比較関数を呼び、最初の不一致で止める（early exit）",
+    "全要素が等しければ一致（長さ0同士も一致）"
+  ],
+  "引数": { "left": "左", "right": "右", "element_size": "要素1つの大きさ（1以上）", "equal_fn": "要素の等価判定（必須）", "equal": "結果を書く先" },
+  "戻り値": [{ "FcSliceStatus": "成功は FC_SLICE_OK。不正は FC_SLICE_INVALID_ARGUMENT" }],
+  "副作用": { "equal": "成功時だけ、一致なら1、不一致なら0を書く" },
+  "補足": ["比較関数が必須なのは、padding を含む bit 比較を避けるため", "要素の大きさの積が uint64 を超える長さは、位置の計算で拒否される"]
+}
+*/
+FcSliceStatus fc_slice_equal(const FcSliceValue *left, const FcSliceValue *right, uint64_t element_size,
+    FcElementEqualFn equal_fn, int *equal);
+
 #endif
