@@ -156,6 +156,13 @@ typedef struct {
 }
 */
 static int type_is_move_only(Checker *checker, FcSpan name);
+/*
+{
+  "責務": { "resolve_call_arg_base": "前方宣言。借用・配列の規則で呼び出しの引数を検査する（定義は resolve_call_arg の後ろ）" },
+  "引数": { "checker": "検査の状態", "arg": "引数の式のノード", "param": "対応する PARAM。無ければ NULL" },
+  "戻り値": [{ "FcScopeStatus": "resolve_call_arg と同じ" }]
+}
+*/
 static FcScopeStatus resolve_call_arg_base(Checker *checker, const FcAstNode *arg, const FcAstNode *param);
 
 /*
