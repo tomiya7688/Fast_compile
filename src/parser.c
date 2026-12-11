@@ -198,8 +198,82 @@ static FcAstNode *parse_type_name(Parser *p)
 
 /*
 {
-  "責務": { "parse_type": "型を読む。`&T` は借用の型として BORROW_TYPE にし、子に T の TYPE_REF を置く。それ以外は型名を読む" },
+  "責務": { "parse_array_type": "固定長配列の型 `[T; N]` を読み、ARRAY_TYPE にする。子は要素の TYPE_REF と長さの INT の順" },
   "処理": [
+    "先頭の `[` を読み、要素の型名を parse_type_name で読む",
+    "`;` を読み、長さが整数リテラルであることを確かめて INT にする",
+    "`]` を読み、範囲を [ から ] の終わりまでにして ARRAY_TYPE を作る"
+  ],
+  "引数": { "p": "解析状態" },
+  "戻り値": [{ "FcAstNode *": "ARRAY_TYPEノード。失敗時はNULL" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": {
+    "長さの前の ';' の欠落": "要素の後ろに ';' が無ければ `配列の長さの前に ';' が必要です`",
+    "長さの欠落": "';' の後ろが整数リテラルでなければ `配列の長さが必要です`",
+    "閉じ括弧の欠落": "長さの後ろに ']' が無ければ `配列の型を閉じる ']' が必要です`"
+  },
+  "補足": ["要素は型名1つだけで、`&T` と配列の入れ子は parse_type_name が拒否する", "長さの値の範囲と 0 は名前検査が判断する"]
+}
+*/
+static FcAstNode *parse_array_type(Parser *p)
+{
+    FcSpan span = p->current.span;
+    FcSpan length_span;
+    FcAstNode *element;
+    FcAstNode *length;
+    FcAstNode *node;
+
+    advance(p); /* [ */
+    element = parse_type_name(p);
+    if (element == NULL) {
+        return NULL;
+    }
+    if (!expect(p, FC_TOKEN_SEMICOLON, "配列の長さの前に ';' が必要です")) {
+        fc_ast_free(element);
+        return NULL;
+    }
+    if (p->current.kind != FC_TOKEN_INT) {
+        set_error(p, p->current.span, "配列の長さが必要です");
+        fc_ast_free(element);
+        return NULL;
+    }
+    length_span = p->current.span;
+    advance(p); /* 整数リテラル */
+    length = new_node(p, FC_AST_INT, length_span);
+    if (length == NULL) {
+        fc_ast_free(element);
+        return NULL;
+    }
+    span.end = p->current.span.end;
+    if (!expect(p, FC_TOKEN_RBRACKET, "配列の型を閉じる ']' が必要です")) {
+        fc_ast_free(element);
+        fc_ast_free(length);
+        return NULL;
+    }
+    node = new_node(p, FC_AST_ARRAY_TYPE, span);
+    if (node == NULL) {
+        fc_ast_free(element);
+        fc_ast_free(length);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、失敗時は親と残りの子だけを解放する */
+    if (add_child(p, node, element) != 0) {
+        fc_ast_free(length);
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, length) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_type": "型を読む。`&T` は借用の型として BORROW_TYPE にし、子に T の TYPE_REF を置く。`[T; N]` は parse_array_type に任せる。それ以外は型名を読む" },
+  "処理": [
+    "先頭が [ なら parse_array_type で固定長配列の型を読む",
     "先頭が & でなければ、parse_type_name で型名を読む",
     "& なら読み飛ばし、後ろの型名を parse_type_name で読む",
     "& から型名の終わりまでの範囲の BORROW_TYPE を作り、TYPE_REF を子として入れる"
@@ -217,6 +291,9 @@ static FcAstNode *parse_type(Parser *p)
     FcAstNode *inner;
     FcAstNode *node;
 
+    if (p->current.kind == FC_TOKEN_LBRACKET) {
+        return parse_array_type(p);
+    }
     if (p->current.kind != FC_TOKEN_AMP) {
         return parse_type_name(p);
     }
@@ -579,11 +656,65 @@ static FcAstNode *parse_qualified(Parser *p, FcAstNode *left)
 
 /*
 {
-  "責務": { "parse_postfix": "一次式の後ろに続く `.メンバー`・`::シンボル`・`(引数)` を左から読む" },
+  "責務": { "parse_index": "添字の式 `左[添字]` を読み、INDEX にする。子は対象の式と添字の式の順" },
+  "処理": [
+    "先頭の `[` を読み、添字を parse_expression で読む",
+    "`]` を読み、範囲を対象の始まりから ] の終わりまでにして INDEX を作る"
+  ],
+  "引数": {
+    "p": "解析状態",
+    "left": "添字の対象の式。所有を受け取る"
+  },
+  "戻り値": [{ "FcAstNode *": "INDEXノード。失敗時はNULL（left は解放される）" }],
+  "副作用": { "p": "字句を消費する。失敗時はfailedが1になる" },
+  "エラー": { "閉じ括弧の欠落": "添字の後ろに ']' が無ければ `添字を閉じる ']' が必要です`" }
+}
+*/
+static FcAstNode *parse_index(Parser *p, FcAstNode *left)
+{
+    FcSpan span = left->span;
+    FcAstNode *index;
+    FcAstNode *node;
+
+    advance(p); /* [ */
+    index = parse_expression(p);
+    if (index == NULL) {
+        fc_ast_free(left);
+        return NULL;
+    }
+    span.end = p->current.span.end;
+    if (!expect(p, FC_TOKEN_RBRACKET, "添字を閉じる ']' が必要です")) {
+        fc_ast_free(left);
+        fc_ast_free(index);
+        return NULL;
+    }
+    node = new_node(p, FC_AST_INDEX, span);
+    if (node == NULL) {
+        fc_ast_free(left);
+        fc_ast_free(index);
+        return NULL;
+    }
+    /* add_child は失敗時に子を解放するので、失敗時は親と残りの子だけを解放する */
+    if (add_child(p, node, left) != 0) {
+        fc_ast_free(index);
+        fc_ast_free(node);
+        return NULL;
+    }
+    if (add_child(p, node, index) != 0) {
+        fc_ast_free(node);
+        return NULL;
+    }
+    return node;
+}
+
+/*
+{
+  "責務": { "parse_postfix": "一次式の後ろに続く `.メンバー`・`::シンボル`・`(引数)`・`[添字]` を左から読む" },
   "処理": [
     "`.` なら名前を読み、MEMBERで包む",
     "`::` なら parse_qualified で包む",
     "`(` なら parse_call で包む",
+    "`[` なら parse_index で包む",
     "それ以外が来たら止める"
   ],
   "引数": {
@@ -632,6 +763,8 @@ static FcAstNode *parse_postfix(Parser *p, FcAstNode *left)
             left = parse_qualified(p, left);
         } else if (p->current.kind == FC_TOKEN_LPAREN) {
             left = parse_call(p, left);
+        } else if (p->current.kind == FC_TOKEN_LBRACKET) {
+            left = parse_index(p, left);
         } else {
             break;
         }

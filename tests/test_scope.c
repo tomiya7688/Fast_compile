@@ -851,8 +851,86 @@ static int test_borrow_references(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_array_params": "引数の固定長配列の名前検査（添字の範囲・型・move-only の要素・呼び出しの同一性）を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_params(void)
+{
+    /* 定数の添字が範囲内なら通る。定数でない添字は後の検査で拒否する */
+    CHECK(expect_ok("fn f(a: [int; 3]) -> int { return a[2]; }") == 0);
+    CHECK(expect_ok("fn f(a: [int; 3]) -> int { return a[1 + 1]; }") == 0);
+    /* 定数でない添字は範囲を検査できないので拒否する（位置は添字） */
+    CHECK(expect_error("fn f(a: [int; 3]) -> int { var i = 1; return a[i]; }", FC_SCOPE_OUT_OF_RANGE,
+                       "添字は定数の整数にしてください（この版では実行時の添字は使えません）", 1, 48) == 0);
+    /* 要素が Copy の配列は Copy。値として読むことも、別の名前へ複製することもできる */
+    CHECK(expect_ok("fn f(a: [int; 3]) -> int { const b = a; return a[0]; }") == 0);
+    CHECK(expect_ok("fn g(a: [int; 3]) -> int { return a[0]; } fn f(a: [int; 3]) -> int { return g(a); }") == 0);
+    /* 要素が move-only の配列は、move で移せる */
+    CHECK(expect_ok("fn f(a: [string; 2]) -> int { const b = move a; return 0; }") == 0);
+    CHECK(expect_ok("fn g(a: [string; 2]) -> int { return 0; } fn f(a: [string; 2]) -> int { return g(move a); }") == 0);
+
+    /* 定数の添字が範囲外なら、添字の位置で拒否する */
+    CHECK(expect_error("fn f(a: [int; 3]) -> int { return a[3]; }", FC_SCOPE_OUT_OF_RANGE,
+        "添字が配列の長さの範囲外です", 1, 37) == 0);
+    CHECK(expect_error("fn f(a: [int; 3]) -> int { return a[-1]; }", FC_SCOPE_OUT_OF_RANGE,
+        "添字が配列の長さの範囲外です", 1, 37) == 0);
+    /* 添字が整数でなければ拒否する */
+    CHECK(expect_error("fn f(a: [int; 3]) -> int { return a[true]; }", FC_SCOPE_TYPE_MISMATCH,
+        "添字は整数です", 1, 37) == 0);
+    /* 添字の対象が配列の引数の名前でなければ、対象の位置で拒否する */
+    CHECK(expect_error("fn f(a: int) -> int { return a[0]; }", FC_SCOPE_TYPE_MISMATCH,
+        "添字の対象は配列型の引数の名前だけです", 1, 30) == 0);
+    /* move-only の要素は値として読めないので、添字の位置で拒否する */
+    CHECK(expect_error("fn f(a: [string; 2]) -> int { return a[0]; }", FC_SCOPE_MOVE_INVALID,
+        "move-only の要素は値として使えません", 1, 38) == 0);
+    /* move-only の配列を move なしで値として渡すと、既存の規則で拒否する */
+    CHECK(expect_error("fn g(a: [string; 2]) -> int { return 0; } fn f(a: [string; 2]) -> int { return g(a); }",
+        FC_SCOPE_MOVE_REQUIRED, "move-only の値は move で明示してください", 1, 82) == 0);
+
+    /* 配列の引数に渡せるのは、同じ型の配列の名前だけ。長さが違えば拒否する */
+    CHECK(expect_error("fn g(a: [int; 4]) -> int { return 0; } fn f(a: [int; 3]) -> int { return g(a); }",
+        FC_SCOPE_TYPE_MISMATCH, "配列の引数には、同じ型の配列の名前だけを渡せます", 1, 76) == 0);
+    /* 配列の引数に名前以外（整数）を渡せば拒否する */
+    CHECK(expect_error("fn g(a: [int; 3]) -> int { return 0; } fn f(void) -> int { return g(1); }",
+        FC_SCOPE_TYPE_MISMATCH, "配列の引数には、同じ型の配列の名前だけを渡せます", 1, 69) == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_declarations": "固定長配列の型を書ける位置（引数だけ）と、長さ・要素の型の検査を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_declarations(void)
+{
+    /* 変数・戻り値・field の型には、位置を示して拒否する */
+    CHECK(expect_error("fn f(void) { var x: [int; 3] = 0; }", FC_SCOPE_TYPE_MISMATCH,
+        "固定長配列の型は引数の型にだけ書けます", 1, 21) == 0);
+    CHECK(expect_error("struct S { a: [int; 3]; }", FC_SCOPE_TYPE_MISMATCH,
+        "固定長配列の型は引数の型にだけ書けます", 1, 15) == 0);
+    /* 長さは1以上。0 は範囲外として拒否する */
+    CHECK(expect_error("fn f(a: [int; 0]) -> int { return 0; }", FC_SCOPE_OUT_OF_RANGE,
+        "配列の長さは1以上の整数リテラルにしてください", 1, 15) == 0);
+    /* 要素の型は定義済みの型でなければならない。void は要素にできない */
+    CHECK(expect_error("fn f(a: [Foo; 3]) -> int { return 0; }", FC_SCOPE_UNDEFINED,
+        "未定義の名前です", 1, 10) == 0);
+    CHECK(expect_error("fn f(a: [void; 3]) -> int { return 0; }", FC_SCOPE_TYPE_MISMATCH,
+        "配列の要素に void は書けません", 1, 10) == 0);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_array_params() != 0) {
+        return 1;
+    }
+    if (test_array_declarations() != 0) {
+        return 1;
+    }
     if (test_move_ownership() != 0) {
         return 1;
     }

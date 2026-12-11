@@ -398,4 +398,90 @@ FcStringStatus fc_string_index(const FcStringValue *value, uint64_t index, unsig
 */
 FcStringStatus fc_string_compare(const FcStringValue *left, const FcStringValue *right, int *order);
 
+/*
+{
+  "責務": { "FcArrayType": "固定長配列の型 [T; N] の値。要素の型名の範囲と長さ N を持つ" },
+  "フィールド": {
+    "element": "要素の型名（TYPE_REF）の範囲。同一性は、ソース内の綴りをバイト列として比べて決める",
+    "length": "長さ N（1以上）"
+  },
+  "補足": ["struct の名前も組み込み型の名前も、綴りで比べる。解決は名前検査が行う"]
+}
+*/
+typedef struct {
+    FcSpan element;
+    uint64_t length;
+} FcArrayType;
+
+/*
+{
+  "責務": { "fc_array_type_same": "2つの固定長配列の型が同じかを返す。要素の綴りと長さが両方同じなら同じ型" },
+  "処理": [
+    "source が NULL なら同じとしない",
+    "長さが違えば同じとしない",
+    "要素の範囲の綴りを、長さを揃えてバイト列として比べる"
+  ],
+  "引数": {
+    "source": "綴りを持つソース",
+    "left": "比べる一方の型",
+    "right": "比べる他方の型"
+  },
+  "戻り値": [{ "int": "同じ型なら1、違うか引数が不正なら0" }]
+}
+*/
+int fc_array_type_same(const FcSource *source, FcArrayType left, FcArrayType right);
+
+/*
+{
+  "責務": { "fc_array_type_is_move_only": "固定長配列の型が move-only かを返す。要素が move-only の時だけ配列も move-only" },
+  "処理": ["要素の判定を、そのまま配列の判定とする（要素が Copy なら配列も Copy）"],
+  "引数": { "element_move_only": "要素が move-only なら非0" },
+  "戻り値": [{ "int": "move-only なら1、Copy なら0" }]
+}
+*/
+int fc_array_type_is_move_only(int element_move_only);
+
+/*
+{
+  "責務": { "fc_array_length": "配列の長さの式（整数リテラル）を uint64 の値として求め、1以上であるかを検査する" },
+  "処理": [
+    "fc_eval_const_int を ulong の範囲で評価する。定数でない式は引数の誤り",
+    "負の値と 0 は範囲外（長さは1以上）",
+    "成功なら値を length に書く"
+  ],
+  "引数": {
+    "source": "ソース",
+    "expr": "長さの式",
+    "length": "求めた長さの書込み先",
+    "diagnostic": "評価の誤りの書込み先。NULL は不可"
+  },
+  "戻り値": [{ "FcTypeStatus": "成功は FC_TYPE_OK。引数不正と定数でない式は FC_TYPE_INVALID_ARGUMENT、0・負・uint64 の超過は FC_TYPE_OUT_OF_RANGE" }],
+  "副作用": { "length": "成功時に値を書く", "diagnostic": "評価の誤りの時に位置と説明を書く" }
+}
+*/
+FcTypeStatus fc_array_length(const FcSource *source, const FcAstNode *expr, uint64_t *length,
+    FcDiagnostic *diagnostic);
+
+/*
+{
+  "責務": { "fc_check_array_index": "定数の添字が、長さ length の配列の範囲（0 以上 length 未満）に収まるかを検査する。定数でない添字は範囲を検査できないので拒否する" },
+  "処理": [
+    "fc_eval_const_int を long の範囲で評価する。範囲外のリテラルは評価の段階で範囲外",
+    "定数でなければ成功とする（実行時の検査は後続の作業で定める）",
+    "負の値、または length 以上の値は範囲外"
+  ],
+  "引数": {
+    "source": "ソース",
+    "index": "添字の式",
+    "length": "配列の長さ N",
+    "diagnostic": "評価の誤りの書込み先。NULL は不可"
+  },
+  "戻り値": [{ "FcTypeStatus": "範囲内の定数の添字は FC_TYPE_OK。範囲外は FC_TYPE_OUT_OF_RANGE。引数不正と定数でない添字は FC_TYPE_INVALID_ARGUMENT" }],
+  "副作用": { "diagnostic": "評価の誤りの時に位置と説明を書く" },
+  "補足": ["値の規則は fc_eval_const_int と同じ。定数でない除算も定数でないと扱う"]
+}
+*/
+FcTypeStatus fc_check_array_index(const FcSource *source, const FcAstNode *index, uint64_t length,
+    FcDiagnostic *diagnostic);
+
 #endif

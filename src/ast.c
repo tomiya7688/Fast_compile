@@ -179,6 +179,8 @@ const char *fc_ast_kind_name(FcAstKind kind)
     case FC_AST_MOVE: return "MOVE";
     case FC_AST_BORROW_TYPE: return "BORROW_TYPE";
     case FC_AST_BORROW: return "BORROW";
+    case FC_AST_ARRAY_TYPE: return "ARRAY_TYPE";
+    case FC_AST_INDEX: return "INDEX";
     default: return "UNKNOWN";
     }
 }

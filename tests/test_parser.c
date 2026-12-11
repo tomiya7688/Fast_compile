@@ -631,8 +631,53 @@ static int test_borrow_syntax(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_array_syntax": "固定長配列の型 [T; N] と添字 a[i] の構文を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_syntax(void)
+{
+    /* 配列の型は ARRAY_TYPE にし、子は要素の TYPE_REF と長さの INT の順 */
+    CHECK(expect_dump("fn f(a: [int; 3]) { }",
+        "PROGRAM 1:1-1:22\n"
+        "  FUNCTION 1:1-1:22\n"
+        "    IDENT 1:4-1:5\n"
+        "    PARAM 1:6-1:17\n"
+        "      IDENT 1:6-1:7\n"
+        "      ARRAY_TYPE 1:9-1:17\n"
+        "        TYPE_REF 1:10-1:13\n"
+        "        INT 1:15-1:16\n"
+        "    BLOCK 1:19-1:22\n") == 0);
+
+    /* 添字の式は INDEX にし、子は対象と添字の順。範囲は対象から ] の終わりまで */
+    CHECK(expect_dump("const b = a[1];",
+        "PROGRAM 1:1-1:16\n"
+        "  VAR_DECL 1:1-1:16\n"
+        "    IDENT 1:7-1:8\n"
+        "    INDEX 1:11-1:15\n"
+        "      IDENT 1:11-1:12\n"
+        "      INT 1:13-1:14\n") == 0);
+
+    /* 長さの前の ';' がなければ、閉じ括弧の位置で拒否する */
+    CHECK(expect_error("fn f(a: [int]) { }", "配列の長さの前に ';' が必要です", 1, 13) == 0);
+    /* 長さが整数リテラルでなければ、その位置で拒否する */
+    CHECK(expect_error("fn f(a: [int; x]) { }", "配列の長さが必要です", 1, 15) == 0);
+    /* 配列の型を閉じる ']' がなければ、その位置で拒否する */
+    CHECK(expect_error("fn f(a: [int; 3) { }", "配列の型を閉じる ']' が必要です", 1, 16) == 0);
+    /* 要素は型名1つ。& の要素は拒否する */
+    CHECK(expect_error("fn f(a: [&int; 3]) { }", "型が必要です", 1, 10) == 0);
+    /* 添字を閉じる ']' がなければ、その位置で拒否する */
+    CHECK(expect_error("const b = a[1;", "添字を閉じる ']' が必要です", 1, 14) == 0);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_array_syntax() != 0) {
+        return 1;
+    }
     if (test_move_expression() != 0) {
         return 1;
     }

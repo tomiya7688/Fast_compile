@@ -873,8 +873,187 @@ static int test_string_compare_invalid_arguments(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "parse_const_init": "`const k = 式;` の形を解析し、初期化式のノードを返す（テスト用）" },
+  "処理": ["fc_parse で解析し、先頭の VAR_DECL の最後の子（初期化式）を返す"],
+  "引数": {
+    "text": "ソースの文字列",
+    "program": "解析結果の PROGRAM の受け取り先。解放は呼び出し側",
+    "diagnostic": "解析の診断"
+  },
+  "戻り値": [{ "const FcAstNode *": "初期化式のノード。解析に失敗すれば NULL" }]
+}
+*/
+static const FcAstNode *parse_const_init(const char *text, FcAstNode **program, FcDiagnostic *diagnostic)
+{
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    const FcAstNode *decl;
+
+    *program = fc_parse(&source, diagnostic);
+    if (*program == NULL || (*program)->child_count == 0) {
+        return NULL;
+    }
+    decl = (*program)->children[0];
+    return decl->children[decl->child_count - 1];
+}
+
+/*
+{
+  "責務": { "array_length_of": "`const k = 式;` の式を固定長配列の長さとして求める（テスト用）" },
+  "引数": {
+    "text": "ソースの文字列",
+    "length": "求めた長さの受け取り先"
+  },
+  "戻り値": [{ "FcTypeStatus": "fc_array_length の結果。解析に失敗すれば FC_TYPE_INVALID_ARGUMENT" }]
+}
+*/
+static FcTypeStatus array_length_of(const char *text, uint64_t *length)
+{
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    FcDiagnostic diagnostic;
+    FcAstNode *program = NULL;
+    const FcAstNode *init = parse_const_init(text, &program, &diagnostic);
+    FcTypeStatus status = FC_TYPE_INVALID_ARGUMENT;
+
+    if (init != NULL) {
+        status = fc_array_length(&source, init, length, &diagnostic);
+    }
+    fc_ast_free(program);
+    return status;
+}
+
+/*
+{
+  "責務": { "array_index_of": "`const k = 式;` の式を添字として、長さ length の配列に対して検査する（テスト用）" },
+  "引数": {
+    "text": "ソースの文字列",
+    "length": "配列の長さ"
+  },
+  "戻り値": [{ "FcTypeStatus": "fc_check_array_index の結果。解析に失敗すれば FC_TYPE_INVALID_ARGUMENT" }]
+}
+*/
+static FcTypeStatus array_index_of(const char *text, uint64_t length)
+{
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    FcDiagnostic diagnostic;
+    FcAstNode *program = NULL;
+    const FcAstNode *init = parse_const_init(text, &program, &diagnostic);
+    FcTypeStatus status = FC_TYPE_INVALID_ARGUMENT;
+
+    if (init != NULL) {
+        status = fc_check_array_index(&source, init, length, &diagnostic);
+    }
+    fc_ast_free(program);
+    return status;
+}
+
+/*
+{
+  "責務": { "test_array_type_identity": "固定長配列の型の同一性（要素の綴りと長さ）と、NULL の扱いを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_type_identity(void)
+{
+    /* 綴りは "int int long int"。範囲は順に int・int・long・int */
+    const char *text = "int int long int";
+    FcSource source = {(unsigned char *)text, strlen(text)};
+    FcArrayType int3 = {make_span(0, 3), 3};
+    FcArrayType int3_again = {make_span(4, 7), 3};
+    FcArrayType int3_last = {make_span(13, 16), 3};
+    FcArrayType int4 = {make_span(0, 3), 4};
+    FcArrayType long3 = {make_span(8, 12), 3};
+
+    /* 要素の綴りと長さが同じなら、範囲が違っても同じ型 */
+    CHECK(fc_array_type_same(&source, int3, int3_again) == 1);
+    CHECK(fc_array_type_same(&source, int3, int3_last) == 1);
+    /* 長さが違えば、要素が同じでも別の型。対称にも成り立つ */
+    CHECK(fc_array_type_same(&source, int3, int4) == 0);
+    CHECK(fc_array_type_same(&source, int4, int3) == 0);
+    /* 要素の綴りが違えば、長さが同じでも別の型 */
+    CHECK(fc_array_type_same(&source, int3, long3) == 0);
+    /* 引数が不正（ソースなし）なら同じとは言わない */
+    CHECK(fc_array_type_same(NULL, int3, int3_again) == 0);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_copy_rule": "固定長配列の Copy と move-only は、要素の判定をそのまま受け継ぐことを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_copy_rule(void)
+{
+    /* 要素が Copy なら配列も Copy */
+    CHECK(fc_array_type_is_move_only(0) == 0);
+    /* 要素が move-only なら配列も move-only */
+    CHECK(fc_array_type_is_move_only(1) == 1);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_length_values": "固定長配列の長さの取り出しを確かめる。0・負・範囲外は拒否する" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_length_values(void)
+{
+    uint64_t length = 0;
+
+    CHECK(array_length_of("const k = 3;", &length) == FC_TYPE_OK);
+    CHECK(length == 3);
+    CHECK(array_length_of("const k = 1;", &length) == FC_TYPE_OK);
+    CHECK(length == 1);
+    CHECK(array_length_of("const k = 18446744073709551615;", &length) == FC_TYPE_OK);
+    CHECK(length == UINT64_MAX);
+    /* 長さは1以上。0 は拒否する */
+    CHECK(array_length_of("const k = 0;", &length) == FC_TYPE_OUT_OF_RANGE);
+    CHECK(array_length_of("const k = -1;", &length) == FC_TYPE_OUT_OF_RANGE);
+    /* uint64 を超えるリテラルは拒否する */
+    CHECK(array_length_of("const k = 18446744073709551616;", &length) == FC_TYPE_OUT_OF_RANGE);
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_array_index_constant": "定数の添字の範囲検査を確かめる。範囲外と負の値は拒否し、定数でない添字も拒否する" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_array_index_constant(void)
+{
+    /* 長さ3の配列。0 以上 3 未満は通る */
+    CHECK(array_index_of("const k = 0;", 3) == FC_TYPE_OK);
+    CHECK(array_index_of("const k = 2;", 3) == FC_TYPE_OK);
+    CHECK(array_index_of("const k = 1 + 1;", 3) == FC_TYPE_OK);
+    /* 3 以上と負の値は範囲外 */
+    CHECK(array_index_of("const k = 3;", 3) == FC_TYPE_OUT_OF_RANGE);
+    CHECK(array_index_of("const k = 2 + 1;", 3) == FC_TYPE_OUT_OF_RANGE);
+    CHECK(array_index_of("const k = -1;", 3) == FC_TYPE_OUT_OF_RANGE);
+    /* int の範囲を超える添字は、式の評価の段階で範囲外 */
+    CHECK(array_index_of("const k = 9223372036854775808;", 3) == FC_TYPE_OUT_OF_RANGE);
+    /* 定数でない添字は範囲を検査できないので、この版では拒否する（未検査の添字は作らない） */
+    CHECK(array_index_of("const k = x;", 3) == FC_TYPE_INVALID_ARGUMENT);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_array_type_identity() != 0) {
+        return 1;
+    }
+    if (test_array_copy_rule() != 0) {
+        return 1;
+    }
+    if (test_array_length_values() != 0) {
+        return 1;
+    }
+    if (test_array_index_constant() != 0) {
+        return 1;
+    }
     if (test_string_layout_constants() != 0) {
         return 1;
     }

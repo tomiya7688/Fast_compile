@@ -159,6 +159,15 @@ static int type_is_move_only(Checker *checker, FcSpan name);
 
 /*
 {
+  "責務": { "check_field_type": "field と固定長配列の要素の型名を検査する（前方宣言。check_array_type より先に使うため、ここで宣言する）" },
+  "引数": { "checker": "検査の状態", "type": "型名（TYPE_REF）の範囲" },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。その他の結果は check_field_type の定義どおり" }]
+}
+*/
+static FcScopeStatus check_field_type(Checker *checker, const FcAstNode *type);
+
+/*
+{
   "責務": { "find_struct_index": "名前に対応する struct を、PROGRAM の子の添字で返す（前方宣言。type_is_move_only より先に使うため、ここで宣言する）" },
   "引数": { "checker": "検査の状態", "name": "探す型名の範囲" },
   "戻り値": [{ "size_t": "見つかった添字。見つからなければ PROGRAM の子の数" }]
@@ -312,6 +321,33 @@ static FcScopeStatus declare_name(Checker *checker, const FcAstNode *ident, FcSy
 
 /* struct の field に void を使った時の説明文 */
 #define MESSAGE_FIELD_VOID "void は field の型に使えません"
+
+/* 固定長配列の型を変数・戻り値・field に書いた時の説明文。位置は型 */
+#define MESSAGE_ARRAY_POSITION "固定長配列の型は引数の型にだけ書けます"
+
+/* 配列の長さが1以上の整数リテラルでない時の説明文。位置は長さ */
+#define MESSAGE_ARRAY_LENGTH "配列の長さは1以上の整数リテラルにしてください"
+
+/* 配列の要素に void を書いた時の説明文。位置は要素の型名 */
+#define MESSAGE_ARRAY_ELEMENT_VOID "配列の要素に void は書けません"
+
+/* 配列の引数に、同じ型の配列の名前以外を渡した時の説明文。位置は引数 */
+#define MESSAGE_ARRAY_ARG "配列の引数には、同じ型の配列の名前だけを渡せます"
+
+/* 添字の対象が配列型の引数の名前でない時の説明文。位置は対象 */
+#define MESSAGE_INDEX_TARGET "添字の対象は配列型の引数の名前だけです"
+
+/* 添字が整数でない時の説明文。位置は添字 */
+#define MESSAGE_INDEX_TYPE "添字は整数です"
+
+/* 定数の添字が範囲外の時の説明文。位置は添字 */
+#define MESSAGE_INDEX_RANGE "添字が配列の長さの範囲外です"
+
+/* 添字が定数の整数でない時の説明文。位置は添字。範囲を検査できないので拒否する */
+#define MESSAGE_INDEX_CONSTANT "添字は定数の整数にしてください（この版では実行時の添字は使えません）"
+
+/* move-only の要素を値として読んだ時の説明文。位置は添字の式 */
+#define MESSAGE_INDEX_MOVE "move-only の要素は値として使えません"
 
 /* struct の field の型名が型（struct・enum）でない時の説明文 */
 #define MESSAGE_FIELD_NOT_TYPE "型の名前ではありません"
@@ -954,14 +990,14 @@ static FcTypeKind declared_return_type(const Checker *checker, const FcAstNode *
 
 /*
 {
-  "責務": { "param_type_node": "引数の型名（TYPE_REF）を返す。借用の型 &T なら、その中の T の TYPE_REF を返す" },
+  "責務": { "param_type_node": "引数の型の節（TYPE_REF または固定長配列の ARRAY_TYPE）を返す。借用の型 &T なら、その中の型の節を返す" },
   "処理": [
     "子が2つでなければNULLを返す",
     "2番目の子が BORROW_TYPE なら、その子（TYPE_REF）を型名とする",
-    "型名が取り出せない、または TYPE_REF でなければNULLを返す"
+    "型の節が取り出せない、または TYPE_REF でも ARRAY_TYPE でもなければNULLを返す"
   ],
-  "引数": { "param": "PARAMノード。子は IDENT と型（TYPE_REF または BORROW_TYPE）の順" },
-  "戻り値": [{ "const FcAstNode *": "型名のTYPE_REF。無ければNULL" }]
+  "引数": { "param": "PARAMノード。子は IDENT と型（TYPE_REF・ARRAY_TYPE または BORROW_TYPE）の順" },
+  "戻り値": [{ "const FcAstNode *": "型の節（TYPE_REF または ARRAY_TYPE）。無ければNULL" }]
 }
 */
 static const FcAstNode *param_type_node(const FcAstNode *param)
@@ -975,7 +1011,7 @@ static const FcAstNode *param_type_node(const FcAstNode *param)
     if (type->kind == FC_AST_BORROW_TYPE) {
         type = type->child_count == 1 ? type->children[0] : NULL;
     }
-    if (type == NULL || type->kind != FC_AST_TYPE_REF) {
+    if (type == NULL || (type->kind != FC_AST_TYPE_REF && type->kind != FC_AST_ARRAY_TYPE)) {
         return NULL;
     }
     return type;
@@ -1054,7 +1090,8 @@ static FcTypeKind param_type(const Checker *checker, const FcAstNode *param)
 {
     const FcAstNode *type = param_type_node(param);
 
-    if (type == NULL) {
+    /* 固定長配列の型は名前の型ではないので、FC_TYPE_NONE として扱う（要素の情報は symbol に別に書く） */
+    if (type == NULL || type->kind == FC_AST_ARRAY_TYPE) {
         return FC_TYPE_NONE;
     }
     return fc_type_from_name(checker->source, type->span);
@@ -1096,6 +1133,36 @@ static void record_struct_type(const Checker *checker, const FcAstNode *annotati
 
 /*
 {
+  "責務": { "record_array_type": "引数の固定長配列の型を、名前の記録（symbol）に書く" },
+  "処理": [
+    "has_array_type を1にし、要素の型名の範囲を書く",
+    "長さを fc_array_length で求めて書く（妥当性は check_array_type が検査済み）",
+    "is_move_only は要素の型が move-only かで決める。要素が Copy なら配列も Copy"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "type": "ARRAY_TYPE ノード。子は要素の TYPE_REF と長さの INT",
+    "symbol": "書く先の名前の記録。所有しない"
+  },
+  "副作用": { "symbol": "has_array_type・array_length・array_element・is_move_only を書く" }
+}
+*/
+static void record_array_type(Checker *checker, const FcAstNode *type, FcSymbol *symbol)
+{
+    FcDiagnostic diagnostic;
+    uint64_t length = 0;
+
+    symbol->has_array_type = 1;
+    symbol->array_element = type->children[0]->span;
+    if (fc_array_length(checker->source, type->children[1], &length, &diagnostic) != FC_TYPE_OK) {
+        length = 0;
+    }
+    symbol->array_length = length;
+    symbol->is_move_only = fc_array_type_is_move_only(type_is_move_only(checker, symbol->array_element));
+}
+
+/*
+{
   "責務": { "declare_param": "引数の名前を登録し、注釈の型を宣言の型として記録する" },
   "処理": [
     "IDENTを PARAM として登録する。重複なら位置付きで報告する",
@@ -1126,13 +1193,48 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
 
         symbol->type = param_type(checker, param);
         symbol->is_borrow = param_is_borrow(param);
-        if (type != NULL) {
+        if (type != NULL && type->kind == FC_AST_ARRAY_TYPE) {
+            record_array_type(checker, type, symbol);
+        } else if (type != NULL) {
             record_struct_type(checker, type, symbol);
             /* 借用は所有しないので、move-only の型でも move-only にしない */
             symbol->is_move_only = symbol->is_borrow ? 0 : type_is_move_only(checker, type->span);
         }
     }
     return FC_SCOPE_OK;
+}
+
+/*
+{
+  "責務": { "check_array_type": "引数の固定長配列の型について、長さと要素の型を検査する" },
+  "処理": [
+    "長さの式を fc_array_length で求め、1以上の整数リテラルでなければ長さの位置で拒否する",
+    "要素の型が void なら要素の位置で拒否する",
+    "要素の型は check_field_type と同じ規則で検査する（組み込み・string・型の宣言・未定義）"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "type": "ARRAY_TYPE ノード。子は要素の TYPE_REF と長さの INT"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。長さの誤りは FC_SCOPE_OUT_OF_RANGE、void は FC_SCOPE_TYPE_MISMATCH、未定義の要素は FC_SCOPE_UNDEFINED" }],
+  "副作用": { "diagnostic": "拒否する時に位置と説明を書く。要素の型を参照の一覧に記録することがある" }
+}
+*/
+static FcScopeStatus check_array_type(Checker *checker, const FcAstNode *type)
+{
+    const FcAstNode *element = type->children[0];
+    uint64_t length = 0;
+    FcDiagnostic diagnostic;
+
+    if (fc_array_length(checker->source, type->children[1], &length, &diagnostic) != FC_TYPE_OK) {
+        set_diagnostic(checker, type->children[1]->span, MESSAGE_ARRAY_LENGTH);
+        return FC_SCOPE_OUT_OF_RANGE;
+    }
+    if (fc_type_from_name(checker->source, element->span) == FC_TYPE_VOID) {
+        set_diagnostic(checker, element->span, MESSAGE_ARRAY_ELEMENT_VOID);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return check_field_type(checker, element);
 }
 
 /*
@@ -1149,6 +1251,11 @@ static FcScopeStatus declare_param(Checker *checker, const FcAstNode *param)
 */
 static FcScopeStatus check_param_type(Checker *checker, const FcAstNode *param)
 {
+    const FcAstNode *type = param_type_node(param);
+
+    if (type != NULL && type->kind == FC_AST_ARRAY_TYPE) {
+        return check_array_type(checker, type);
+    }
     if (param_type(checker, param) == FC_TYPE_VOID) {
         set_diagnostic(checker, param_type_node(param)->span, MESSAGE_VOID_PARAM);
         return FC_SCOPE_INVALID_SIGNATURE;
@@ -1447,7 +1554,14 @@ static int init_is_move_only(Checker *checker, const FcAstNode *init)
 */
 static FcScopeStatus declare_var(Checker *checker, const FcAstNode *node, FcSymbolKind kind)
 {
-    FcTypeKind type = decl_type(checker, node);
+    FcTypeKind type;
+
+    /* 固定長配列の型は引数の型にだけ書ける。変数の注釈なら位置を示して拒否する */
+    if (node->child_count == 3 && node->children[1]->kind == FC_AST_ARRAY_TYPE) {
+        set_diagnostic(checker, node->children[1]->span, MESSAGE_ARRAY_POSITION);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    type = decl_type(checker, node);
     FcScopeStatus status = declare_name(checker, node->children[0], kind);
     FcSymbol *symbol;
 
@@ -2278,6 +2392,60 @@ static FcScopeStatus resolve_borrow_operand(Checker *checker, const FcAstNode *b
 
 /*
 {
+  "責務": { "resolve_array_arg": "固定長配列の引数を検査する。同じ型（要素の綴りと長さ）の配列の名前だけを渡せる" },
+  "処理": [
+    "引数が move 式なら、その中の式を対象にする。対象が名前でなければ拒否する",
+    "resolve_expr で名前の使用を検査する（未定義・move 済み・move なしの move-only の使用はここで拒否される）",
+    "対象の名前の記録が配列で、要素の綴りと長さが引数の型と同じなら成功とする"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "arg": "呼び出しの引数の式",
+    "type": "引数の型の ARRAY_TYPE ノード"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。名前の検査の結果、または型の不一致は FC_SCOPE_TYPE_MISMATCH" }],
+  "副作用": { "diagnostic": "拒否する時に引数の位置と説明を書く" }
+}
+*/
+static FcScopeStatus resolve_array_arg(Checker *checker, const FcAstNode *arg, const FcAstNode *type)
+{
+    const FcAstNode *name = arg->kind == FC_AST_MOVE ? arg->children[0] : arg;
+    const FcSymbol *symbol;
+    FcArrayType expected;
+    FcArrayType actual;
+    FcDiagnostic diagnostic;
+    FcScopeStatus status;
+
+    if (name->kind != FC_AST_IDENT) {
+        set_diagnostic(checker, arg->span, MESSAGE_ARRAY_ARG);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    status = resolve_expr(checker, arg);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    symbol = fc_scope_lookup(checker->table, checker->source, name->span);
+    /* 引数の型の長さは宣言の時に検査済み。ここで誤れば、型が一致しないとして拒否する */
+    expected.element = type->children[0]->span;
+    if (fc_array_length(checker->source, type->children[1], &expected.length, &diagnostic) != FC_TYPE_OK) {
+        set_diagnostic(checker, arg->span, MESSAGE_ARRAY_ARG);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    if (symbol == NULL || !symbol->has_array_type) {
+        set_diagnostic(checker, arg->span, MESSAGE_ARRAY_ARG);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    actual.element = symbol->array_element;
+    actual.length = symbol->array_length;
+    if (!fc_array_type_same(checker->source, expected, actual)) {
+        set_diagnostic(checker, arg->span, MESSAGE_ARRAY_ARG);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "resolve_call_arg": "関数呼び出しの1つの引数を検査する。借用の引数は &名前 か借用の名前だけを受け入れ、値の引数には借用を渡さない" },
   "処理": [
     "引数が BORROW なら、対応する引数が借用の型のときだけ resolve_borrow_operand で検査し、それ以外は値の引数への借用として拒否する",
@@ -2297,6 +2465,12 @@ static FcScopeStatus resolve_borrow_operand(Checker *checker, const FcAstNode *b
 static FcScopeStatus resolve_call_arg(Checker *checker, const FcAstNode *arg, const FcAstNode *param)
 {
     int borrow_param = param != NULL && param_is_borrow(param);
+    const FcAstNode *type = param == NULL ? NULL : param_type_node(param);
+
+    /* 固定長配列の引数は、同じ型の配列の名前だけを渡せる */
+    if (type != NULL && type->kind == FC_AST_ARRAY_TYPE) {
+        return resolve_array_arg(checker, arg, type);
+    }
 
     if (arg->kind == FC_AST_BORROW) {
         if (!borrow_param) {
@@ -2411,6 +2585,76 @@ static FcScopeStatus check_borrow_overlap(Checker *checker, const FcAstNode *nod
 
 /*
 {
+  "責務": { "resolve_index": "添字の式 `a[i]` を検査する。対象は配列型の引数の名前で、定数の添字は範囲内でなければならない" },
+  "処理": [
+    "対象が名前でなければ拒否する",
+    "対象の名前を借用として使い、未定義と move 済みを検査する",
+    "対象の名前が配列型の引数でなければ拒否する",
+    "添字の式を resolve_expr で検査し、整数でない型が分かっていれば拒否する",
+    "添字が定数の整数で、0 以上 N 未満かを fc_check_array_index で検査する。定数でない添字は拒否する",
+    "要素が move-only なら値として読めないので拒否する"
+  ],
+  "引数": {
+    "checker": "検査の状態",
+    "node": "INDEX ノード。子は対象と添字の式の順"
+  },
+  "戻り値": [{ "FcScopeStatus": "成功は FC_SCOPE_OK。対象の誤りと整数でない添字は FC_SCOPE_TYPE_MISMATCH、範囲外は FC_SCOPE_OUT_OF_RANGE、move-only の要素は FC_SCOPE_MOVE_INVALID" }],
+  "副作用": { "diagnostic": "拒否する時に位置と説明を書く" },
+  "補足": ["型が分からない添字（名前の型が未確定の式）は整数かどうかを検査しない", "定数でない添字は未検査の添字を作らないため拒否する。実行時の検査は後続の作業"]
+}
+*/
+static FcScopeStatus resolve_index(Checker *checker, const FcAstNode *node)
+{
+    const FcAstNode *base = node->children[0];
+    const FcAstNode *index = node->children[1];
+    const FcSymbol *symbol;
+    ExprType index_type;
+    FcDiagnostic diagnostic;
+    FcTypeStatus index_status;
+    FcScopeStatus status;
+
+    if (base->kind != FC_AST_IDENT) {
+        set_diagnostic(checker, base->span, MESSAGE_INDEX_TARGET);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    status = use_name(checker, base, USE_BORROW);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    symbol = fc_scope_lookup(checker->table, checker->source, base->span);
+    if (symbol == NULL || !symbol->has_array_type) {
+        set_diagnostic(checker, base->span, MESSAGE_INDEX_TARGET);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    status = resolve_expr(checker, index);
+    if (status != FC_SCOPE_OK) {
+        return status;
+    }
+    index_type = infer_expr(checker, index);
+    if (index_type.type != FC_TYPE_NONE && !index_type.untyped && !fc_type_is_integer(index_type.type)) {
+        set_diagnostic(checker, index->span, MESSAGE_INDEX_TYPE);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
+    /* 添字は定数で、かつ 0 以上 N 未満でなければならない。範囲を検査できない添字は拒否する */
+    index_status = fc_check_array_index(checker->source, index, symbol->array_length, &diagnostic);
+    if (index_status == FC_TYPE_INVALID_ARGUMENT) {
+        set_diagnostic(checker, index->span, MESSAGE_INDEX_CONSTANT);
+        return FC_SCOPE_OUT_OF_RANGE;
+    }
+    if (index_status != FC_TYPE_OK) {
+        set_diagnostic(checker, index->span, MESSAGE_INDEX_RANGE);
+        return FC_SCOPE_OUT_OF_RANGE;
+    }
+    /* 要素が move-only の配列は、配列の記録も move-only なので、要素の値を読むのを拒否する */
+    if (symbol->is_move_only) {
+        set_diagnostic(checker, node->span, MESSAGE_INDEX_MOVE);
+        return FC_SCOPE_MOVE_INVALID;
+    }
+    return FC_SCOPE_OK;
+}
+
+/*
+{
   "責務": { "resolve_expr": "式の中で使われている名前を検査する。二項演算は子の検査の後に両辺の型を照合する" },
   "処理": [
     "IDENTは値としての使用として検査する。move-only の値は move なしでは拒否する。借用の名前は値として使えないので拒否する",
@@ -2486,6 +2730,8 @@ static FcScopeStatus resolve_expr(Checker *checker, const FcAstNode *node)
             }
         }
         return check_call(checker, node);
+    case FC_AST_INDEX:
+        return resolve_index(checker, node);
     case FC_AST_BINARY:
         for (i = 0; i < node->child_count; i++) {
             status = resolve_expr(checker, node->children[i]);
@@ -2974,6 +3220,10 @@ static FcScopeStatus check_function(Checker *checker, const FcAstNode *node, int
             }
         } else if (child->kind == FC_AST_BLOCK) {
             status = resolve_block_body(checker, child);
+        } else if (child->kind == FC_AST_ARRAY_TYPE) {
+            /* 戻り値の固定長配列の型は、この版では書けない */
+            set_diagnostic(checker, child->span, MESSAGE_ARRAY_POSITION);
+            status = FC_SCOPE_TYPE_MISMATCH;
         } else {
             /* 名前・受け手の型・戻り値の型は検査しない */
             status = FC_SCOPE_OK;
@@ -3054,6 +3304,10 @@ static FcScopeStatus check_field_type(Checker *checker, const FcAstNode *type)
     FcTypeKind kind = fc_type_from_name(checker->source, type->span);
     FcSymbol *symbol;
 
+    if (type->kind == FC_AST_ARRAY_TYPE) {
+        set_diagnostic(checker, type->span, MESSAGE_ARRAY_POSITION);
+        return FC_SCOPE_TYPE_MISMATCH;
+    }
     if (kind == FC_TYPE_VOID) {
         set_diagnostic(checker, type->span, MESSAGE_FIELD_VOID);
         return FC_SCOPE_TYPE_MISMATCH;
@@ -3628,6 +3882,8 @@ FcScopeStatus fc_scope_declare(FcScopeTable *table, const FcSource *source, FcSp
     table->symbols[table->symbol_count].signature = NULL;
     table->symbols[table->symbol_count].has_struct_type = 0;
     table->symbols[table->symbol_count].is_move_only = 0;
+    table->symbols[table->symbol_count].has_array_type = 0;
+    table->symbols[table->symbol_count].array_length = 0;
     table->symbols[table->symbol_count].moved = 0;
     table->symbols[table->symbol_count].loop_nest = 0;
     table->symbols[table->symbol_count].is_borrow = 0;
