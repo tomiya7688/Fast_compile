@@ -1039,4 +1039,118 @@ FcResultStatus fc_result_copy(const void *source, void *destination, FcResultLay
 FcResultStatus fc_result_equal(const void *left, const void *right, FcResultLayout layout,
     FcElementEqualFn ok_equal, FcElementEqualFn err_equal, int *equal);
 
+/*
+{
+  "責務": { "FcTypeParam": "汎用の型引数 T の内部表現。名前の綴りの範囲だけを持つ（宣言構文は未決定のため固定しない）" },
+  "フィールド": { "name": "型引数の名前の範囲。同一性は綴りをバイト列として比べて決める" }
+}
+*/
+typedef struct {
+    FcSpan name;
+} FcTypeParam;
+
+/*
+{
+  "責務": { "FcOpaqueOp": "opaque な型引数 T の値に対する操作の種類を表す" },
+  "値": {
+    "FC_OPAQUE_OP_UNKNOWN": "未知の操作（拒否する）",
+    "FC_OPAQUE_OP_MOVE": "move（許す）",
+    "FC_OPAQUE_OP_BORROW": "borrow &T（許す）",
+    "FC_OPAQUE_OP_STORE": "変数・field・要素・Result・array への格納（許す）",
+    "FC_OPAQUE_OP_RETURN": "return（許す）",
+    "FC_OPAQUE_OP_PASS": "引数への受け渡し（move。許す）",
+    "FC_OPAQUE_OP_ARITH": "算術（拒否する）",
+    "FC_OPAQUE_OP_EQUAL": "== / !=（拒否する）",
+    "FC_OPAQUE_OP_ORDER": "順序比較（拒否する）",
+    "FC_OPAQUE_OP_COPY": "複写（拒否する。descriptor の copy が無い）",
+    "FC_OPAQUE_OP_METHOD": "method 呼び出し（拒否する）",
+    "FC_OPAQUE_OP_FIELD": "field 参照（拒否する）",
+    "FC_OPAQUE_OP_INDEX": "添字（拒否する）",
+    "FC_OPAQUE_OP_SIZE": "size・alignment を前提にする操作（拒否する）",
+    "FC_OPAQUE_OP_CONDITION": "条件式としての使用（拒否する）",
+    "FC_OPAQUE_OP_CAST": "型変換（拒否する）",
+    "FC_OPAQUE_OP_LITERAL": "リテラルの代入（拒否する）"
+  }
+}
+*/
+typedef enum {
+    FC_OPAQUE_OP_UNKNOWN = 0,
+    FC_OPAQUE_OP_MOVE,
+    FC_OPAQUE_OP_BORROW,
+    FC_OPAQUE_OP_STORE,
+    FC_OPAQUE_OP_RETURN,
+    FC_OPAQUE_OP_PASS,
+    FC_OPAQUE_OP_ARITH,
+    FC_OPAQUE_OP_EQUAL,
+    FC_OPAQUE_OP_ORDER,
+    FC_OPAQUE_OP_COPY,
+    FC_OPAQUE_OP_METHOD,
+    FC_OPAQUE_OP_FIELD,
+    FC_OPAQUE_OP_INDEX,
+    FC_OPAQUE_OP_SIZE,
+    FC_OPAQUE_OP_CONDITION,
+    FC_OPAQUE_OP_CAST,
+    FC_OPAQUE_OP_LITERAL
+} FcOpaqueOp;
+
+/*
+{
+  "責務": { "FcOpaqueStatus": "opaque な T への操作の検査結果を表す" },
+  "値": {
+    "FC_OPAQUE_ALLOWED": "許す操作",
+    "FC_OPAQUE_DENIED": "opaque な T には定義が無いため拒否する操作",
+    "FC_OPAQUE_INVALID": "操作の種類が未知、または引数が不正"
+  }
+}
+*/
+typedef enum {
+    FC_OPAQUE_ALLOWED = 0,
+    FC_OPAQUE_DENIED,
+    FC_OPAQUE_INVALID
+} FcOpaqueStatus;
+
+/*
+{
+  "責務": { "fc_type_param_same": "2つの型引数が同じかを返す。名前の綴りが同じなら同じ" },
+  "引数": { "source": "綴りを持つソース", "left": "一方", "right": "他方" },
+  "戻り値": [{ "int": "同じなら1、違うか引数不正（範囲外を含む）なら0" }]
+}
+*/
+int fc_type_param_same(const FcSource *source, FcTypeParam left, FcTypeParam right);
+
+/*
+{
+  "責務": { "fc_opaque_is_move_only": "opaque な T が move-only かを返す。descriptor の copy が無いため常に move-only" },
+  "戻り値": [{ "int": "常に1" }]
+}
+*/
+int fc_opaque_is_move_only(void);
+
+/*
+{
+  "責務": { "fc_opaque_op_name": "操作の種類の名前（診断用）を返す" },
+  "引数": { "op": "操作の種類" },
+  "戻り値": [{ "const char *": "名前。未知の値は \"unknown\"" }]
+}
+*/
+const char *fc_opaque_op_name(FcOpaqueOp op);
+
+/*
+{
+  "責務": { "fc_opaque_op_check": "opaque な T の値への単項の操作が許されるかを判定する" },
+  "引数": { "op": "操作の種類" },
+  "戻り値": [{ "FcOpaqueStatus": "move・borrow・格納・return・受け渡しは ALLOWED。他の既知の操作は DENIED。未知は INVALID" }]
+}
+*/
+FcOpaqueStatus fc_opaque_op_check(FcOpaqueOp op);
+
+/*
+{
+  "責務": { "fc_opaque_binary_check": "二項演算（算術・等価・順序）の被演算子に opaque な T があれば拒否する" },
+  "引数": { "op": "二項演算の種類（ARITH・EQUAL・ORDER）", "left_opaque": "左が opaque な T なら非0", "right_opaque": "右が opaque な T なら非0" },
+  "戻り値": [{ "FcOpaqueStatus": "どちらかが opaque なら DENIED。どちらも違えば ALLOWED（通常の型の検査へ委ねる）。二項演算でない op は INVALID" }]
+}
+*/
+FcOpaqueStatus fc_opaque_binary_check(FcOpaqueOp op, int left_opaque, int right_opaque);
+
 #endif

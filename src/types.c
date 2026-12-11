@@ -1953,3 +1953,113 @@ FcResultStatus fc_result_equal(const void *left, const void *right, FcResultLayo
         (const unsigned char *)right + layout.payload_offset) != 0;
     return FC_RESULT_OK;
 }
+
+/*
+{
+  "責務": { "fc_type_param_same": "2つの型引数が同じかを返す。名前の綴りが同じなら同じ" },
+  "処理": ["source が NULL なら0", "綴りの比較は span_text_same に任せる"],
+  "引数": { "source": "綴りを持つソース", "left": "一方", "right": "他方" },
+  "戻り値": [{ "int": "同じなら1、違うか引数不正（範囲外を含む）なら0" }]
+}
+*/
+int fc_type_param_same(const FcSource *source, FcTypeParam left, FcTypeParam right)
+{
+    if (source == NULL || source->data == NULL) {
+        return 0;
+    }
+    return span_text_same(source, left.name, right.name);
+}
+
+/*
+{
+  "責務": { "fc_opaque_is_move_only": "opaque な T が move-only かを返す。descriptor の copy が無いため常に move-only" },
+  "戻り値": [{ "int": "常に1" }]
+}
+*/
+int fc_opaque_is_move_only(void)
+{
+    return 1;
+}
+
+/*
+{
+  "責務": { "fc_opaque_op_name": "操作の種類の名前（診断用）を返す" },
+  "引数": { "op": "操作の種類" },
+  "戻り値": [{ "const char *": "名前。未知の値は \"unknown\"" }]
+}
+*/
+const char *fc_opaque_op_name(FcOpaqueOp op)
+{
+    switch (op) {
+    case FC_OPAQUE_OP_MOVE: return "move";
+    case FC_OPAQUE_OP_BORROW: return "borrow";
+    case FC_OPAQUE_OP_STORE: return "store";
+    case FC_OPAQUE_OP_RETURN: return "return";
+    case FC_OPAQUE_OP_PASS: return "pass";
+    case FC_OPAQUE_OP_ARITH: return "arithmetic";
+    case FC_OPAQUE_OP_EQUAL: return "equality";
+    case FC_OPAQUE_OP_ORDER: return "ordering";
+    case FC_OPAQUE_OP_COPY: return "copy";
+    case FC_OPAQUE_OP_METHOD: return "method";
+    case FC_OPAQUE_OP_FIELD: return "field";
+    case FC_OPAQUE_OP_INDEX: return "index";
+    case FC_OPAQUE_OP_SIZE: return "size";
+    case FC_OPAQUE_OP_CONDITION: return "condition";
+    case FC_OPAQUE_OP_CAST: return "cast";
+    case FC_OPAQUE_OP_LITERAL: return "literal";
+    default: return "unknown";
+    }
+}
+
+/*
+{
+  "責務": { "fc_opaque_op_check": "opaque な T の値への単項の操作が許されるかを判定する" },
+  "処理": ["move・borrow・格納・return・受け渡しだけを許す", "他の既知の操作は定義が無いため拒否する", "未知の値は不正とする"],
+  "引数": { "op": "操作の種類" },
+  "戻り値": [{ "FcOpaqueStatus": "許す操作は ALLOWED、他の既知の操作は DENIED、未知は INVALID" }]
+}
+*/
+FcOpaqueStatus fc_opaque_op_check(FcOpaqueOp op)
+{
+    switch (op) {
+    case FC_OPAQUE_OP_MOVE:
+    case FC_OPAQUE_OP_BORROW:
+    case FC_OPAQUE_OP_STORE:
+    case FC_OPAQUE_OP_RETURN:
+    case FC_OPAQUE_OP_PASS:
+        return FC_OPAQUE_ALLOWED;
+    case FC_OPAQUE_OP_ARITH:
+    case FC_OPAQUE_OP_EQUAL:
+    case FC_OPAQUE_OP_ORDER:
+    case FC_OPAQUE_OP_COPY:
+    case FC_OPAQUE_OP_METHOD:
+    case FC_OPAQUE_OP_FIELD:
+    case FC_OPAQUE_OP_INDEX:
+    case FC_OPAQUE_OP_SIZE:
+    case FC_OPAQUE_OP_CONDITION:
+    case FC_OPAQUE_OP_CAST:
+    case FC_OPAQUE_OP_LITERAL:
+        return FC_OPAQUE_DENIED;
+    default:
+        return FC_OPAQUE_INVALID;
+    }
+}
+
+/*
+{
+  "責務": { "fc_opaque_binary_check": "二項演算（算術・等価・順序）の被演算子に opaque な T があれば拒否する" },
+  "処理": ["二項演算でない op は不正とする", "どちらかの被演算子が opaque なら拒否する", "どちらも違えば通常の型の検査へ委ねる"],
+  "引数": { "op": "二項演算の種類", "left_opaque": "左が opaque な T なら非0", "right_opaque": "右が opaque な T なら非0" },
+  "戻り値": [{ "FcOpaqueStatus": "opaque があれば DENIED、無ければ ALLOWED、二項演算でなければ INVALID" }]
+}
+*/
+FcOpaqueStatus fc_opaque_binary_check(FcOpaqueOp op, int left_opaque, int right_opaque)
+{
+    if (op != FC_OPAQUE_OP_ARITH && op != FC_OPAQUE_OP_EQUAL && op != FC_OPAQUE_OP_ORDER) {
+        return FC_OPAQUE_INVALID;
+    }
+    if (left_opaque != 0 || right_opaque != 0) {
+        return FC_OPAQUE_DENIED;
+    }
+    return FC_OPAQUE_ALLOWED;
+}

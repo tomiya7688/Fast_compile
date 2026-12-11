@@ -1969,6 +1969,56 @@ static int test_result_equal(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_opaque_generic": "opaque な型引数 T の合法・違法な操作と型引数の同一性を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_opaque_generic(void)
+{
+    FcSource source;
+    FcTypeParam t = {make_span(0, 1)};
+    FcTypeParam t_again = {make_span(3, 4)};
+    FcTypeParam u = {make_span(6, 7)};
+    FcTypeParam long_name = {make_span(0, 3)};
+    FcTypeParam outside = {make_span(5, 99)};
+    FcOpaqueOp allowed[] = {FC_OPAQUE_OP_MOVE, FC_OPAQUE_OP_BORROW, FC_OPAQUE_OP_STORE, FC_OPAQUE_OP_RETURN,
+        FC_OPAQUE_OP_PASS};
+    FcOpaqueOp denied[] = {FC_OPAQUE_OP_ARITH, FC_OPAQUE_OP_EQUAL, FC_OPAQUE_OP_ORDER, FC_OPAQUE_OP_COPY,
+        FC_OPAQUE_OP_METHOD, FC_OPAQUE_OP_FIELD, FC_OPAQUE_OP_INDEX, FC_OPAQUE_OP_SIZE, FC_OPAQUE_OP_CONDITION,
+        FC_OPAQUE_OP_CAST, FC_OPAQUE_OP_LITERAL};
+    size_t i;
+
+    memset(&source, 0, sizeof(source));
+    source.data = (unsigned char *)"T, T, U";
+    source.length = 7;
+    CHECK(fc_type_param_same(&source, t, t_again) == 1);
+    CHECK(fc_type_param_same(&source, t, u) == 0);
+    CHECK(fc_type_param_same(&source, t, long_name) == 0);
+    CHECK(fc_type_param_same(&source, t, outside) == 0);
+    CHECK(fc_type_param_same(NULL, t, t_again) == 0);
+    CHECK(fc_opaque_is_move_only() == 1);
+    for (i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        CHECK(fc_opaque_op_check(allowed[i]) == FC_OPAQUE_ALLOWED);
+    }
+    for (i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
+        CHECK(fc_opaque_op_check(denied[i]) == FC_OPAQUE_DENIED);
+        CHECK(strcmp(fc_opaque_op_name(denied[i]), "unknown") != 0);
+    }
+    CHECK(fc_opaque_op_check(FC_OPAQUE_OP_UNKNOWN) == FC_OPAQUE_INVALID);
+    CHECK(fc_opaque_op_check((FcOpaqueOp)999) == FC_OPAQUE_INVALID);
+    CHECK(strcmp(fc_opaque_op_name((FcOpaqueOp)999), "unknown") == 0);
+    /* T + T、T + i32、i32 + T は拒否。通常型同士は委譲（ALLOWED） */
+    CHECK(fc_opaque_binary_check(FC_OPAQUE_OP_ARITH, 1, 1) == FC_OPAQUE_DENIED);
+    CHECK(fc_opaque_binary_check(FC_OPAQUE_OP_ARITH, 1, 0) == FC_OPAQUE_DENIED);
+    CHECK(fc_opaque_binary_check(FC_OPAQUE_OP_EQUAL, 0, 1) == FC_OPAQUE_DENIED);
+    CHECK(fc_opaque_binary_check(FC_OPAQUE_OP_ORDER, 1, 1) == FC_OPAQUE_DENIED);
+    CHECK(fc_opaque_binary_check(FC_OPAQUE_OP_ARITH, 0, 0) == FC_OPAQUE_ALLOWED);
+    CHECK(fc_opaque_binary_check(FC_OPAQUE_OP_MOVE, 1, 1) == FC_OPAQUE_INVALID);
+    return 0;
+}
+
 int main(void)
 {
     if (test_result_member_types() != 0) {
@@ -2104,6 +2154,9 @@ int main(void)
         return 1;
     }
     if (test_slice_equal() != 0) {
+        return 1;
+    }
+    if (test_opaque_generic() != 0) {
         return 1;
     }
     puts("test_types: OK");
