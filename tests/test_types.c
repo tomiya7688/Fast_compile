@@ -1849,6 +1849,126 @@ static int test_result_drop_and_move(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "result_int_equal": "テスト用の int の等価判定。呼ばれた回数を数える" },
+  "引数": { "left": "左", "right": "右" },
+  "戻り値": [{ "int": "等しければ非0" }],
+  "副作用": { "result_equal_calls": "呼ばれた回数を増やす" }
+}
+*/
+static int result_equal_calls = 0;
+static int result_int_equal(const void *left, const void *right)
+{
+    result_equal_calls++;
+    return *(const int *)left == *(const int *)right;
+}
+
+/*
+{
+  "責務": { "test_result_copy": "Copy の時だけ複写でき、有効な側だけを複写し、移動元が有効なままであることを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_copy(void)
+{
+    FcResultLayout layout;
+    uint64_t block[2];
+    uint64_t other[2];
+    int ok_value = 7;
+    int err_value = 9;
+    int is_ok = -1;
+    void *position = NULL;
+
+    CHECK(fc_result_layout_make(sizeof(int), sizeof(int), sizeof(int), sizeof(int), &layout) == FC_RESULT_OK);
+    /* Ok の複写: 移動先に値が入り、移動元もそのまま */
+    memset(other, 0, sizeof(other));
+    CHECK(fc_result_make_ok(block, layout, &ok_value) == FC_RESULT_OK);
+    CHECK(fc_result_copy(block, other, layout, 0, 0) == FC_RESULT_OK);
+    CHECK(fc_result_is_ok(block, &is_ok) == FC_RESULT_OK && is_ok == 1);
+    CHECK(fc_result_value(other, layout, &position) == FC_RESULT_OK && *(int *)position == 7);
+    /* Err の複写 */
+    memset(other, 0, sizeof(other));
+    CHECK(fc_result_make_err(block, layout, &err_value) == FC_RESULT_OK);
+    CHECK(fc_result_copy(block, other, layout, 0, 0) == FC_RESULT_OK);
+    CHECK(fc_result_error(other, layout, &position) == FC_RESULT_OK && *(int *)position == 9);
+    CHECK(fc_result_error(block, layout, &position) == FC_RESULT_OK && *(int *)position == 9);
+    /* move-only が混ざると拒否し、移動先は変えない */
+    memset(other, 0, sizeof(other));
+    CHECK(fc_result_copy(block, other, layout, 1, 0) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_copy(block, other, layout, 0, 1) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(other[0] == 0 && other[1] == 0);
+    /* 移動先が値を持つ、同じ領域、NULL、移動元が空は拒否 */
+    CHECK(fc_result_copy(block, block, layout, 0, 0) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_copy(NULL, other, layout, 0, 0) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_copy(other, block, layout, 0, 0) == FC_RESULT_INVALID_ARGUMENT);
+    /* 有効でない側と padding は書かない: 目印を置いた領域で確かめる */
+    {
+        FcResultLayout wide;
+        unsigned char src[32];
+        unsigned char dst[32];
+        char small = 5;
+
+        CHECK(fc_result_layout_make(1, 1, 8, 8, &wide) == FC_RESULT_OK);
+        memset(src, 0xAA, sizeof(src));
+        memset(dst, 0, sizeof(dst));
+        CHECK(fc_result_make_ok(src, wide, &small) == FC_RESULT_OK);
+        CHECK(fc_result_copy(src, dst, wide, 0, 0) == FC_RESULT_OK);
+        CHECK(dst[wide.payload_offset] == 5);
+        CHECK(dst[wide.payload_offset + 1] == 0);
+        CHECK(dst[1] == 0);
+    }
+    return 0;
+}
+
+/*
+{
+  "責務": { "test_result_equal": "tag の違いは payload を読まずに不一致、同じ tag は有効な側だけを比較することを確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_result_equal(void)
+{
+    FcResultLayout layout;
+    uint64_t a[2];
+    uint64_t b[2];
+    int one = 1;
+    int two = 2;
+    int equal = -1;
+
+    CHECK(fc_result_layout_make(sizeof(int), sizeof(int), sizeof(int), sizeof(int), &layout) == FC_RESULT_OK);
+    /* tag が違えば、値が同じでも不一致。比較関数は呼ばない */
+    result_equal_calls = 0;
+    CHECK(fc_result_make_ok(a, layout, &one) == FC_RESULT_OK);
+    CHECK(fc_result_make_err(b, layout, &one) == FC_RESULT_OK);
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, result_int_equal, &equal) == FC_RESULT_OK);
+    CHECK(equal == 0 && result_equal_calls == 0);
+    /* 同じ tag: 値が同じなら一致、違えば不一致 */
+    CHECK(fc_result_make_ok(b, layout, &one) == FC_RESULT_OK);
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, NULL, &equal) == FC_RESULT_OK);
+    CHECK(equal == 1 && result_equal_calls == 1);
+    CHECK(fc_result_make_ok(b, layout, &two) == FC_RESULT_OK);
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, NULL, &equal) == FC_RESULT_OK && equal == 0);
+    /* Err 同士は Err 側の関数だけを呼ぶ（Ok 側が NULL でもよい） */
+    CHECK(fc_result_make_err(a, layout, &two) == FC_RESULT_OK);
+    CHECK(fc_result_make_err(b, layout, &two) == FC_RESULT_OK);
+    result_equal_calls = 0;
+    CHECK(fc_result_equal(a, b, layout, NULL, result_int_equal, &equal) == FC_RESULT_OK);
+    CHECK(equal == 1 && result_equal_calls == 1);
+    /* 有効な側の関数が NULL なら拒否し、結果を書かない */
+    equal = -1;
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, NULL, &equal) == FC_RESULT_INVALID_ARGUMENT && equal == -1);
+    /* NULL・tag が0・破損は拒否 */
+    CHECK(fc_result_equal(NULL, b, layout, result_int_equal, result_int_equal, &equal) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, result_int_equal, NULL) == FC_RESULT_INVALID_ARGUMENT);
+    ((unsigned char *)b)[0] = 0;
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, result_int_equal, &equal) == FC_RESULT_INVALID_ARGUMENT);
+    ((unsigned char *)b)[0] = 7;
+    CHECK(fc_result_equal(a, b, layout, result_int_equal, result_int_equal, &equal) == FC_RESULT_INVALID_ARGUMENT);
+    CHECK(equal == -1);
+    return 0;
+}
+
 int main(void)
 {
     if (test_result_member_types() != 0) {
@@ -1864,6 +1984,12 @@ int main(void)
         return 1;
     }
     if (test_result_drop_and_move() != 0) {
+        return 1;
+    }
+    if (test_result_copy() != 0) {
+        return 1;
+    }
+    if (test_result_equal() != 0) {
         return 1;
     }
     if (test_array_type_identity() != 0) {

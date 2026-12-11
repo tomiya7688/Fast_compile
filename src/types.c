@@ -1874,3 +1874,82 @@ FcResultStatus fc_result_move(void *source, void *destination, FcResultLayout la
     result_tag_write(source, RESULT_TAG_EMPTY);
     return FC_RESULT_OK;
 }
+
+/*
+{
+  "責務": { "fc_result_copy": "Result の構造的な複写。Copy の時だけ、tag と有効な側の payload を移動先へ写す" },
+  "処理": [
+    "NULL、同じ領域、配置の不整合、move-only、移動元の tag が不正、移動先の tag が0でない、のどれかなら拒否する",
+    "有効な側の大きさだけ payload を複製し、最後に tag を書く"
+  ],
+  "引数": { "source": "複写元", "destination": "複写先", "layout": "配置", "ok_move_only": "T が move-only なら非0", "err_move_only": "E が move-only なら非0" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "destination": "成功時に tag と有効な payload を書く。失敗時は変えない" }
+}
+*/
+FcResultStatus fc_result_copy(const void *source, void *destination, FcResultLayout layout, int ok_move_only,
+    int err_move_only)
+{
+    unsigned char tag;
+    uint64_t size;
+
+    if (source == NULL || destination == NULL || source == destination || !result_layout_valid(layout)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    /* move-only が混ざる Result は Copy ではない */
+    if (ok_move_only || err_move_only) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    tag = result_tag_read(source);
+    if ((tag != RESULT_TAG_OK && tag != RESULT_TAG_ERR) || result_tag_read(destination) != RESULT_TAG_EMPTY) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    size = tag == RESULT_TAG_OK ? layout.ok_size : layout.err_size;
+    memcpy((unsigned char *)destination + layout.payload_offset, (const unsigned char *)source + layout.payload_offset,
+        (size_t)size);
+    /* payload を写してから tag を書く */
+    result_tag_write(destination, tag);
+    return FC_RESULT_OK;
+}
+
+/*
+{
+  "責務": { "fc_result_equal": "2つの Result を構造比較する。tag が違えば不一致、同じなら有効な側の値を比べる" },
+  "処理": [
+    "NULL、配置の不整合、どちらかの tag が不正なら拒否する",
+    "tag が違えば不一致とする",
+    "tag が同じなら有効な側の比較関数を1回呼ぶ。NULL なら拒否する"
+  ],
+  "引数": { "left": "左", "right": "右", "layout": "配置", "ok_equal": "T の等価判定", "err_equal": "E の等価判定", "equal": "結果の書込み先" },
+  "戻り値": [{ "FcResultStatus": "成功は FC_RESULT_OK。不正は FC_RESULT_INVALID_ARGUMENT" }],
+  "副作用": { "equal": "成功時だけ書く" }
+}
+*/
+FcResultStatus fc_result_equal(const void *left, const void *right, FcResultLayout layout,
+    FcElementEqualFn ok_equal, FcElementEqualFn err_equal, int *equal)
+{
+    unsigned char left_tag;
+    unsigned char right_tag;
+    FcElementEqualFn equal_fn;
+
+    if (left == NULL || right == NULL || equal == NULL || !result_layout_valid(layout)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    left_tag = result_tag_read(left);
+    right_tag = result_tag_read(right);
+    if ((left_tag != RESULT_TAG_OK && left_tag != RESULT_TAG_ERR) ||
+        (right_tag != RESULT_TAG_OK && right_tag != RESULT_TAG_ERR)) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    if (left_tag != right_tag) {
+        *equal = 0;
+        return FC_RESULT_OK;
+    }
+    equal_fn = left_tag == RESULT_TAG_OK ? ok_equal : err_equal;
+    if (equal_fn == NULL) {
+        return FC_RESULT_INVALID_ARGUMENT;
+    }
+    *equal = equal_fn((const unsigned char *)left + layout.payload_offset,
+        (const unsigned char *)right + layout.payload_offset) != 0;
+    return FC_RESULT_OK;
+}
