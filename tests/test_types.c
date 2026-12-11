@@ -2019,8 +2019,142 @@ static int test_opaque_generic(void)
     return 0;
 }
 
+/* 型記述子のテスト用: 呼ばれた回数を数える drop */
+static int desc_drop_calls;
+
+/*
+{
+  "責務": { "desc_drop": "型記述子の drop_fn として呼ばれた回数を数える" },
+  "引数": { "element": "値の位置", "free_fn": "解放関数（使わない）" },
+  "副作用": { "desc_drop_calls": "1増やす" }
+}
+*/
+static void desc_drop(void *element, FcFreeFn free_fn)
+{
+    (void)element;
+    (void)free_fn;
+    desc_drop_calls++;
+}
+
+/*
+{
+  "責務": { "desc_copy": "型記述子の copy_fn として、4 byte の整数を複写する" },
+  "引数": { "dst": "複写先", "src": "複写元" },
+  "副作用": { "dst": "4 byte を書く" }
+}
+*/
+static void desc_copy(void *dst, const void *src)
+{
+    memcpy(dst, src, 4);
+}
+
+/*
+{
+  "責務": { "test_type_descriptor": "型記述子の layout・move・drop・copy の契約と異常入力の拒否を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_type_descriptor(void)
+{
+    FcTypeDescriptor i32_desc;
+    FcTypeDescriptor owned;
+    FcTypeDescriptor copyable;
+    FcTypeDescriptor bad;
+    FcTypeDescriptor wide;
+    FcResultLayout layout;
+    FcResultLayout expected;
+    int32_t src = 42;
+    int32_t dst = 0;
+    unsigned char buffer[8];
+
+    /* 独立した型: 整数（Copy、drop なし） */
+    CHECK(fc_type_descriptor_make(4, 4, FC_TYPE_DESC_COPY, NULL, desc_copy, &i32_desc) == FC_TYPE_DESC_OK);
+    CHECK(i32_desc.version == FC_TYPE_DESC_VERSION);
+    CHECK(i32_desc.size == 4 && i32_desc.align == 4);
+    CHECK(fc_type_descriptor_validate(&i32_desc) == FC_TYPE_DESC_OK);
+    CHECK(fc_type_descriptor_is_copy(&i32_desc) == 1);
+    CHECK(fc_type_descriptor_copy(&i32_desc, &dst, &src) == FC_TYPE_DESC_OK);
+    CHECK(dst == 42);
+    dst = 0;
+    CHECK(fc_type_descriptor_move(&i32_desc, &dst, &src) == FC_TYPE_DESC_OK);
+    CHECK(dst == 42);
+    desc_drop_calls = 0;
+    CHECK(fc_type_descriptor_drop(&i32_desc, &dst, NULL) == FC_TYPE_DESC_OK);
+    CHECK(desc_drop_calls == 0);
+
+    /* 独立した型: move-only の所有型（drop あり、copy なし） */
+    CHECK(fc_type_descriptor_make(16, 8, FC_TYPE_DESC_NEEDS_DROP, desc_drop, NULL, &owned) == FC_TYPE_DESC_OK);
+    CHECK(fc_type_descriptor_is_copy(&owned) == 0);
+    CHECK(fc_type_descriptor_drop(&owned, buffer, NULL) == FC_TYPE_DESC_OK);
+    CHECK(desc_drop_calls == 1);
+    CHECK(fc_type_descriptor_copy(&owned, &dst, &src) == FC_TYPE_DESC_NOT_COPYABLE);
+    CHECK(fc_type_descriptor_copy(&owned, NULL, &src) == FC_TYPE_DESC_INVALID_ARGUMENT);
+
+    /* 同じ flags の組合せ: drop も copy もある型 */
+    CHECK(fc_type_descriptor_make(4, 4, FC_TYPE_DESC_NEEDS_DROP | FC_TYPE_DESC_COPY, desc_drop, desc_copy,
+        &copyable) == FC_TYPE_DESC_OK);
+
+    /* layout の異常 */
+    CHECK(fc_type_descriptor_make(0, 4, 0, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_LAYOUT);
+    CHECK(fc_type_descriptor_make(4, 0, 0, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_LAYOUT);
+    CHECK(fc_type_descriptor_make(4, 3, 0, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_LAYOUT);
+    CHECK(fc_type_descriptor_make(6, 4, 0, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_LAYOUT);
+    /* flags と関数の食違い、予約ビット */
+    CHECK(fc_type_descriptor_make(4, 4, FC_TYPE_DESC_NEEDS_DROP, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_DROP);
+    CHECK(fc_type_descriptor_make(4, 4, 0, desc_drop, NULL, &bad) == FC_TYPE_DESC_BAD_DROP);
+    CHECK(fc_type_descriptor_make(4, 4, FC_TYPE_DESC_COPY, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_COPY);
+    CHECK(fc_type_descriptor_make(4, 4, 0, NULL, desc_copy, &bad) == FC_TYPE_DESC_BAD_COPY);
+    CHECK(fc_type_descriptor_make(4, 4, 4u, NULL, NULL, &bad) == FC_TYPE_DESC_BAD_FLAGS);
+    CHECK(fc_type_descriptor_make(4, 4, 0, NULL, NULL, NULL) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    /* 構築済みの descriptor を壊した場合 */
+    bad = i32_desc;
+    bad.version = 2;
+    CHECK(fc_type_descriptor_validate(&bad) == FC_TYPE_DESC_BAD_VERSION);
+    bad = i32_desc;
+    bad.version = 0;
+    CHECK(fc_type_descriptor_validate(&bad) == FC_TYPE_DESC_BAD_VERSION);
+    bad = i32_desc;
+    bad.flags |= 0x80u;
+    CHECK(fc_type_descriptor_validate(&bad) == FC_TYPE_DESC_BAD_FLAGS);
+    bad = i32_desc;
+    bad.size = 5;
+    CHECK(fc_type_descriptor_validate(&bad) == FC_TYPE_DESC_BAD_LAYOUT);
+    bad = i32_desc;
+    bad.copy_fn = NULL;
+    CHECK(fc_type_descriptor_validate(&bad) == FC_TYPE_DESC_BAD_COPY);
+    CHECK(fc_type_descriptor_validate(NULL) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    /* 不正な descriptor では、move・drop・copy は何もしない */
+    dst = 7;
+    CHECK(fc_type_descriptor_move(&bad, &dst, &src) == FC_TYPE_DESC_BAD_COPY);
+    CHECK(dst == 7);
+    CHECK(fc_type_descriptor_drop(&bad, &dst, NULL) == FC_TYPE_DESC_BAD_COPY);
+    CHECK(fc_type_descriptor_move(&i32_desc, NULL, &src) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    CHECK(fc_type_descriptor_move(&i32_desc, &dst, NULL) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    CHECK(fc_type_descriptor_drop(&owned, NULL, NULL) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    CHECK(fc_type_descriptor_is_copy(NULL) == 0);
+    bad = i32_desc;
+    bad.size = 0;
+    CHECK(fc_type_descriptor_is_copy(&bad) == 0);
+
+    /* Result の配置は既存の計算と一致する */
+    CHECK(fc_type_descriptor_result_layout(&i32_desc, &owned, &layout) == FC_TYPE_DESC_OK);
+    CHECK(fc_result_layout_make(4, 4, 16, 8, &expected) == FC_RESULT_OK);
+    CHECK(layout.size == expected.size && layout.align == expected.align);
+    CHECK(layout.payload_offset == expected.payload_offset);
+    CHECK(fc_type_descriptor_result_layout(&i32_desc, NULL, &layout) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    CHECK(fc_type_descriptor_result_layout(&i32_desc, &owned, NULL) == FC_TYPE_DESC_INVALID_ARGUMENT);
+    CHECK(fc_type_descriptor_result_layout(&bad, &owned, &layout) == FC_TYPE_DESC_BAD_LAYOUT);
+    /* 大きさが uint64 に収まらない配置は拒否 */
+    CHECK(fc_type_descriptor_make(UINT64_MAX - 7, 8, 0, NULL, NULL, &wide) == FC_TYPE_DESC_OK);
+    CHECK(fc_type_descriptor_result_layout(&wide, &wide, &layout) == FC_TYPE_DESC_TOO_LARGE);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_type_descriptor() != 0) {
+        return 1;
+    }
     if (test_result_member_types() != 0) {
         return 1;
     }

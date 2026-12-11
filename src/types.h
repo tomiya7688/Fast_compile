@@ -1153,4 +1153,139 @@ FcOpaqueStatus fc_opaque_op_check(FcOpaqueOp op);
 */
 FcOpaqueStatus fc_opaque_binary_check(FcOpaqueOp op, int left_opaque, int right_opaque);
 
+/*
+{
+  "責務": { "FcTypeDescStatus": "型記述子の検査と操作の結果を表す" },
+  "値": {
+    "FC_TYPE_DESC_OK": "成功",
+    "FC_TYPE_DESC_INVALID_ARGUMENT": "引数が NULL",
+    "FC_TYPE_DESC_BAD_VERSION": "ABI版が未知（0を含む）",
+    "FC_TYPE_DESC_BAD_FLAGS": "予約ビットが立っている",
+    "FC_TYPE_DESC_BAD_LAYOUT": "size が0、align が2の冪でない、size が align の倍数でない",
+    "FC_TYPE_DESC_BAD_DROP": "NEEDS_DROP と drop_fn の有無が食い違う",
+    "FC_TYPE_DESC_BAD_COPY": "COPY と copy_fn の有無が食い違う",
+    "FC_TYPE_DESC_NOT_COPYABLE": "COPY の無い型（move-only）を複写しようとした",
+    "FC_TYPE_DESC_TOO_LARGE": "配置の総バイト数が uint64 の範囲を超える"
+  }
+}
+*/
+typedef enum {
+    FC_TYPE_DESC_OK = 0,
+    FC_TYPE_DESC_INVALID_ARGUMENT,
+    FC_TYPE_DESC_BAD_VERSION,
+    FC_TYPE_DESC_BAD_FLAGS,
+    FC_TYPE_DESC_BAD_LAYOUT,
+    FC_TYPE_DESC_BAD_DROP,
+    FC_TYPE_DESC_BAD_COPY,
+    FC_TYPE_DESC_NOT_COPYABLE,
+    FC_TYPE_DESC_TOO_LARGE
+} FcTypeDescStatus;
+
+/* 型記述子の ABI 版。レイアウトを変える時だけ上げる */
+#define FC_TYPE_DESC_VERSION 1u
+/* flags: 所有する資源があり drop_fn が必須 */
+#define FC_TYPE_DESC_NEEDS_DROP 1u
+/* flags: 複写でき copy_fn が必須。無ければ move-only */
+#define FC_TYPE_DESC_COPY 2u
+
+/*
+{
+  "責務": { "FcTypeCopyFn": "型記述子の複写の境界。src の値を dst へ複写する（size byte。重ならない領域）" }
+}
+*/
+typedef void (*FcTypeCopyFn)(void *dst, const void *src);
+
+/*
+{
+  "責務": { "FcTypeDescriptor": "opaque な T の size・alignment・move・drop・copy を渡す固定レイアウトの契約（ABI版1）。move は常に size byte のビット複製" },
+  "フィールド": {
+    "version": "ABI版。FC_TYPE_DESC_VERSION と一致すること",
+    "flags": "FC_TYPE_DESC_NEEDS_DROP と FC_TYPE_DESC_COPY の組。他のビットは予約で0",
+    "size": "大きさ（1以上で align の倍数）",
+    "align": "alignment（2の冪）",
+    "drop_fn": "NEEDS_DROP の時だけ非 NULL",
+    "copy_fn": "COPY の時だけ非 NULL"
+  }
+}
+*/
+typedef struct {
+    uint32_t version;
+    uint32_t flags;
+    uint64_t size;
+    uint64_t align;
+    FcElementDropFn drop_fn;
+    FcTypeCopyFn copy_fn;
+} FcTypeDescriptor;
+
+/*
+{
+  "責務": { "fc_type_descriptor_validate": "descriptor が ABI版1の契約を満たすかを検査する" },
+  "処理": ["NULL、版、flags、layout、drop、copy の順に最初の不正を返す"],
+  "引数": { "desc": "検査する descriptor" },
+  "戻り値": [{ "FcTypeDescStatus": "正しければ FC_TYPE_DESC_OK。不正は対応する状態" }]
+}
+*/
+FcTypeDescStatus fc_type_descriptor_validate(const FcTypeDescriptor *desc);
+
+/*
+{
+  "責務": { "fc_type_descriptor_make": "値から descriptor を組み立て、検査して返す" },
+  "引数": { "size": "大きさ", "align": "alignment", "flags": "flags", "drop_fn": "drop 関数", "copy_fn": "複写関数", "out": "書込み先" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。不正は対応する状態" }],
+  "副作用": { "out": "成功時だけ書く" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_make(uint64_t size, uint64_t align, uint32_t flags, FcElementDropFn drop_fn,
+    FcTypeCopyFn copy_fn, FcTypeDescriptor *out);
+
+/*
+{
+  "責務": { "fc_type_descriptor_is_copy": "descriptor が複写できる型かを返す" },
+  "引数": { "desc": "descriptor" },
+  "戻り値": [{ "int": "正しい descriptor で COPY が立っていれば1。それ以外（NULL・不正を含む）は0" }]
+}
+*/
+int fc_type_descriptor_is_copy(const FcTypeDescriptor *desc);
+
+/*
+{
+  "責務": { "fc_type_descriptor_move": "値を size byte ビット複製で移す（再配置）" },
+  "引数": { "desc": "descriptor", "dst": "移動先", "src": "移動元。以後使わない" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。不正な descriptor はその状態、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "dst": "成功時だけ size byte を書く。移動先の以前の値は drop しない" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_move(const FcTypeDescriptor *desc, void *dst, const void *src);
+
+/*
+{
+  "責務": { "fc_type_descriptor_drop": "NEEDS_DROP の型なら drop_fn を呼ぶ。そうでなければ何もしない" },
+  "引数": { "desc": "descriptor", "value": "値の位置", "free_fn": "解放関数（drop_fn へ渡す）" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。不正な descriptor はその状態、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "value": "drop_fn が所有する資源を解放する" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_drop(const FcTypeDescriptor *desc, void *value, FcFreeFn free_fn);
+
+/*
+{
+  "責務": { "fc_type_descriptor_copy": "COPY の型の値を copy_fn で複写する" },
+  "引数": { "desc": "descriptor", "dst": "複写先", "src": "複写元（複写後も有効）" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。COPY が無ければ NOT_COPYABLE。不正な descriptor はその状態、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "dst": "copy_fn が書く" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_copy(const FcTypeDescriptor *desc, void *dst, const void *src);
+
+/*
+{
+  "責務": { "fc_type_descriptor_result_layout": "T と E の descriptor から Result<T,E> の配置を求める" },
+  "引数": { "ok": "T の descriptor", "err": "E の descriptor", "layout": "書込み先" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。descriptor の不正はその状態、溢れは TOO_LARGE、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "layout": "成功時だけ書く" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_result_layout(const FcTypeDescriptor *ok, const FcTypeDescriptor *err,
+    FcResultLayout *layout);
+
 #endif

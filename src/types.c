@@ -1,5 +1,6 @@
 #include "types.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -2062,4 +2063,192 @@ FcOpaqueStatus fc_opaque_binary_check(FcOpaqueOp op, int left_opaque, int right_
         return FC_OPAQUE_DENIED;
     }
     return FC_OPAQUE_ALLOWED;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_validate": "descriptor が ABI版1の契約を満たすかを検査する" },
+  "処理": ["NULL、版、flags、layout、drop、copy の順に最初の不正を返す"],
+  "引数": { "desc": "検査する descriptor" },
+  "戻り値": [{ "FcTypeDescStatus": "正しければ FC_TYPE_DESC_OK。不正は対応する状態" }]
+}
+*/
+FcTypeDescStatus fc_type_descriptor_validate(const FcTypeDescriptor *desc)
+{
+    if (desc == NULL) {
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
+    if (desc->version != FC_TYPE_DESC_VERSION) {
+        return FC_TYPE_DESC_BAD_VERSION;
+    }
+    if ((desc->flags & ~(FC_TYPE_DESC_NEEDS_DROP | FC_TYPE_DESC_COPY)) != 0) {
+        return FC_TYPE_DESC_BAD_FLAGS;
+    }
+    if (desc->size == 0 || desc->align == 0 || (desc->align & (desc->align - 1)) != 0
+        || desc->size % desc->align != 0) {
+        return FC_TYPE_DESC_BAD_LAYOUT;
+    }
+    /* flags と関数の有無は、どちらか一方だけの状態を許さない */
+    if (((desc->flags & FC_TYPE_DESC_NEEDS_DROP) != 0) != (desc->drop_fn != NULL)) {
+        return FC_TYPE_DESC_BAD_DROP;
+    }
+    if (((desc->flags & FC_TYPE_DESC_COPY) != 0) != (desc->copy_fn != NULL)) {
+        return FC_TYPE_DESC_BAD_COPY;
+    }
+    return FC_TYPE_DESC_OK;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_make": "値から descriptor を組み立て、検査して返す" },
+  "引数": { "size": "大きさ", "align": "alignment", "flags": "flags", "drop_fn": "drop 関数", "copy_fn": "複写関数", "out": "書込み先" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。不正は対応する状態" }],
+  "副作用": { "out": "成功時だけ書く" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_make(uint64_t size, uint64_t align, uint32_t flags, FcElementDropFn drop_fn,
+    FcTypeCopyFn copy_fn, FcTypeDescriptor *out)
+{
+    FcTypeDescriptor made;
+    FcTypeDescStatus status;
+
+    if (out == NULL) {
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
+    made.version = FC_TYPE_DESC_VERSION;
+    made.flags = flags;
+    made.size = size;
+    made.align = align;
+    made.drop_fn = drop_fn;
+    made.copy_fn = copy_fn;
+    status = fc_type_descriptor_validate(&made);
+    if (status != FC_TYPE_DESC_OK) {
+        return status;
+    }
+    *out = made;
+    return FC_TYPE_DESC_OK;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_is_copy": "descriptor が複写できる型かを返す" },
+  "引数": { "desc": "descriptor" },
+  "戻り値": [{ "int": "正しい descriptor で COPY が立っていれば1。それ以外（NULL・不正を含む）は0" }]
+}
+*/
+int fc_type_descriptor_is_copy(const FcTypeDescriptor *desc)
+{
+    if (fc_type_descriptor_validate(desc) != FC_TYPE_DESC_OK) {
+        return 0;
+    }
+    return (desc->flags & FC_TYPE_DESC_COPY) != 0;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_move": "値を size byte ビット複製で移す（再配置）" },
+  "引数": { "desc": "descriptor", "dst": "移動先", "src": "移動元。以後使わない" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。不正な descriptor はその状態、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "dst": "成功時だけ size byte を書く。移動先の以前の値は drop しない" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_move(const FcTypeDescriptor *desc, void *dst, const void *src)
+{
+    FcTypeDescStatus status = fc_type_descriptor_validate(desc);
+
+    if (status != FC_TYPE_DESC_OK) {
+        return status;
+    }
+    if (dst == NULL || src == NULL) {
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
+    /* size_t に収まらない大きさ（32bit 環境）は、複製できないので拒否する */
+    if (desc->size > (uint64_t)SIZE_MAX) {
+        return FC_TYPE_DESC_TOO_LARGE;
+    }
+    memmove(dst, src, (size_t)desc->size);
+    return FC_TYPE_DESC_OK;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_drop": "NEEDS_DROP の型なら drop_fn を呼ぶ。そうでなければ何もしない" },
+  "引数": { "desc": "descriptor", "value": "値の位置", "free_fn": "解放関数（drop_fn へ渡す）" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。不正な descriptor はその状態、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "value": "drop_fn が所有する資源を解放する" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_drop(const FcTypeDescriptor *desc, void *value, FcFreeFn free_fn)
+{
+    FcTypeDescStatus status = fc_type_descriptor_validate(desc);
+
+    if (status != FC_TYPE_DESC_OK) {
+        return status;
+    }
+    if (value == NULL) {
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
+    if ((desc->flags & FC_TYPE_DESC_NEEDS_DROP) != 0) {
+        desc->drop_fn(value, free_fn);
+    }
+    return FC_TYPE_DESC_OK;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_copy": "COPY の型の値を copy_fn で複写する" },
+  "引数": { "desc": "descriptor", "dst": "複写先", "src": "複写元（複写後も有効）" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。COPY が無ければ NOT_COPYABLE。不正な descriptor はその状態、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "dst": "copy_fn が書く" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_copy(const FcTypeDescriptor *desc, void *dst, const void *src)
+{
+    FcTypeDescStatus status = fc_type_descriptor_validate(desc);
+
+    if (status != FC_TYPE_DESC_OK) {
+        return status;
+    }
+    if (dst == NULL || src == NULL) {
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
+    if ((desc->flags & FC_TYPE_DESC_COPY) == 0) {
+        return FC_TYPE_DESC_NOT_COPYABLE;
+    }
+    desc->copy_fn(dst, src);
+    return FC_TYPE_DESC_OK;
+}
+
+/*
+{
+  "責務": { "fc_type_descriptor_result_layout": "T と E の descriptor から Result<T,E> の配置を求める" },
+  "引数": { "ok": "T の descriptor", "err": "E の descriptor", "layout": "書込み先" },
+  "戻り値": [{ "FcTypeDescStatus": "成功は FC_TYPE_DESC_OK。descriptor の不正はその状態、溢れは TOO_LARGE、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "layout": "成功時だけ書く" }
+}
+*/
+FcTypeDescStatus fc_type_descriptor_result_layout(const FcTypeDescriptor *ok, const FcTypeDescriptor *err,
+    FcResultLayout *layout)
+{
+    FcTypeDescStatus status = fc_type_descriptor_validate(ok);
+
+    if (status != FC_TYPE_DESC_OK) {
+        return status;
+    }
+    status = fc_type_descriptor_validate(err);
+    if (status != FC_TYPE_DESC_OK) {
+        return status;
+    }
+    if (layout == NULL) {
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
+    /* 配置の計算は既存の Result の関数へ委ねる（重複させない） */
+    switch (fc_result_layout_make(ok->size, ok->align, err->size, err->align, layout)) {
+    case FC_RESULT_OK:
+        return FC_TYPE_DESC_OK;
+    case FC_RESULT_TOO_LARGE:
+        return FC_TYPE_DESC_TOO_LARGE;
+    default:
+        return FC_TYPE_DESC_INVALID_ARGUMENT;
+    }
 }
