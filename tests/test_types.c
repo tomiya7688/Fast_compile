@@ -2150,6 +2150,115 @@ static int test_type_descriptor(void)
     return 0;
 }
 
+/*
+{
+  "責務": { "test_generic_compile_once": "generic 関数の本文を一度だけ検査・生成し、異なる2つの具体型で共有できることと、異常入力の拒否を確かめる" },
+  "戻り値": [{ "int": "成功は0、失敗は1" }]
+}
+*/
+static int test_generic_compile_once(void)
+{
+    FcGenericFn identity;
+    FcGenericFn dropper;
+    FcGenericFn bad;
+    FcGenericFn unknown;
+    FcGenericFn tmp;
+    FcGenericInstance inst_i32;
+    FcGenericInstance inst_owned;
+    FcGenericInstance dummy;
+    FcTypeDescriptor i32_desc;
+    FcTypeDescriptor owned;
+    FcTypeDescriptor broken;
+    FcOpaqueOp ok_ops[] = {FC_OPAQUE_OP_BORROW, FC_OPAQUE_OP_MOVE, FC_OPAQUE_OP_RETURN};
+    FcOpaqueOp drop_ops[] = {FC_OPAQUE_OP_BORROW};
+    FcOpaqueOp bad_ops[] = {FC_OPAQUE_OP_MOVE, FC_OPAQUE_OP_ARITH, FC_OPAQUE_OP_COPY};
+    FcOpaqueOp unknown_ops[] = {FC_OPAQUE_OP_MOVE, (FcOpaqueOp)999};
+    FcOpaqueOp too_many[FC_GENERIC_MAX_OPS + 1] = {FC_OPAQUE_OP_MOVE};
+    size_t index = 99;
+    int returned = -1;
+    int32_t src = 42;
+    int32_t dst = 0;
+    unsigned char owned_src[16] = {9};
+    unsigned char owned_dst[16] = {0};
+
+    CHECK(fc_type_descriptor_make(4, 4, FC_TYPE_DESC_COPY, NULL, desc_copy, &i32_desc) == FC_TYPE_DESC_OK);
+    CHECK(fc_type_descriptor_make(16, 8, FC_TYPE_DESC_NEEDS_DROP, desc_drop, NULL, &owned) == FC_TYPE_DESC_OK);
+
+    /* 同じ本文を、異なる2つの具体型で使う。検査と生成は1回のまま */
+    CHECK(fc_generic_fn_init(&identity, ok_ops, 3) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_instantiate(&identity, &i32_desc, &inst_i32) == FC_GENERIC_NOT_CHECKED);
+    CHECK(fc_generic_fn_check(&identity, &index) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_check(&identity, &index) == FC_GENERIC_OK);
+    CHECK(identity.body_checks == 1);
+    CHECK(identity.body_codegens == 0);
+    CHECK(fc_generic_fn_instantiate(&identity, &i32_desc, &inst_i32) == FC_GENERIC_OK);
+    CHECK(identity.body_codegens == 1);
+    CHECK(fc_generic_fn_instantiate(&identity, &owned, &inst_owned) == FC_GENERIC_OK);
+    CHECK(identity.body_checks == 1);
+    CHECK(identity.body_codegens == 1);
+    CHECK(identity.instance_count == 2);
+    CHECK(inst_i32.fn == inst_owned.fn);
+    desc_drop_calls = 0;
+    CHECK(fc_generic_instance_run(&inst_i32, &dst, &src, NULL, &returned) == FC_GENERIC_OK);
+    CHECK(returned == 1 && dst == 42);
+    CHECK(fc_generic_instance_run(&inst_owned, owned_dst, owned_src, NULL, &returned) == FC_GENERIC_OK);
+    CHECK(returned == 1 && owned_dst[0] == 9);
+    CHECK(desc_drop_calls == 0);
+    /* 実行しても台帳は増えない */
+    CHECK(identity.body_checks == 1 && identity.body_codegens == 1 && identity.instance_count == 2);
+
+    /* return の無い本文は、値を終わりで drop する（所有型だけ drop が呼ばれる） */
+    CHECK(fc_generic_fn_init(&dropper, drop_ops, 1) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_check(&dropper, NULL) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_instantiate(&dropper, &i32_desc, &inst_i32) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_instantiate(&dropper, &owned, &inst_owned) == FC_GENERIC_OK);
+    CHECK(fc_generic_instance_run(&inst_i32, &dst, &src, NULL, &returned) == FC_GENERIC_OK);
+    CHECK(returned == 0 && desc_drop_calls == 0);
+    CHECK(fc_generic_instance_run(&inst_owned, owned_dst, owned_src, NULL, &returned) == FC_GENERIC_OK);
+    CHECK(returned == 0 && desc_drop_calls == 1);
+    CHECK(dropper.body_checks == 1 && dropper.body_codegens == 1);
+
+    /* 許されない操作を含む本文は、最初の位置で拒否し、結果は固定される */
+    CHECK(fc_generic_fn_init(&bad, bad_ops, 3) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_check(&bad, &index) == FC_GENERIC_BODY_DENIED);
+    CHECK(index == 1);
+    index = 99;
+    CHECK(fc_generic_fn_check(&bad, &index) == FC_GENERIC_BODY_DENIED);
+    CHECK(index == 1 && bad.body_checks == 1);
+    CHECK(fc_generic_fn_instantiate(&bad, &i32_desc, &dummy) == FC_GENERIC_NOT_CHECKED);
+    CHECK(bad.instance_count == 0 && bad.body_codegens == 0);
+    CHECK(fc_generic_fn_init(&unknown, unknown_ops, 2) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_check(&unknown, &index) == FC_GENERIC_BODY_INVALID);
+    CHECK(index == 1);
+
+    /* 不正な descriptor は instance にならず、台帳も増えない */
+    broken = i32_desc;
+    broken.size = 5;
+    CHECK(fc_generic_fn_init(&tmp, ok_ops, 3) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_check(&tmp, NULL) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_instantiate(&tmp, &broken, &dummy) == FC_GENERIC_BAD_DESCRIPTOR);
+    CHECK(tmp.instance_count == 0 && tmp.body_codegens == 0);
+    /* 実行時に descriptor が壊れていれば、何も書かない */
+    inst_i32.desc.version = 7;
+    dst = 5;
+    CHECK(fc_generic_instance_run(&inst_i32, &dst, &src, NULL, &returned) == FC_GENERIC_BAD_DESCRIPTOR);
+    CHECK(dst == 5);
+
+    /* 引数不正 */
+    CHECK(fc_generic_fn_init(NULL, ok_ops, 3) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_fn_init(&tmp, NULL, 1) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_fn_init(&tmp, too_many, FC_GENERIC_MAX_OPS + 1) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_fn_init(&tmp, NULL, 0) == FC_GENERIC_OK);
+    CHECK(fc_generic_fn_check(NULL, NULL) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_fn_instantiate(NULL, &i32_desc, &dummy) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_fn_instantiate(&tmp, NULL, &dummy) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_fn_instantiate(&tmp, &i32_desc, NULL) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_instance_run(NULL, &dst, &src, NULL, &returned) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_instance_run(&inst_owned, NULL, &src, NULL, &returned) == FC_GENERIC_INVALID_ARGUMENT);
+    CHECK(fc_generic_instance_run(&inst_owned, &dst, &src, NULL, NULL) == FC_GENERIC_INVALID_ARGUMENT);
+    return 0;
+}
+
 int main(void)
 {
     if (test_type_descriptor() != 0) {
@@ -2291,6 +2400,9 @@ int main(void)
         return 1;
     }
     if (test_opaque_generic() != 0) {
+        return 1;
+    }
+    if (test_generic_compile_once() != 0) {
         return 1;
     }
     puts("test_types: OK");

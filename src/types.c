@@ -2252,3 +2252,151 @@ FcTypeDescStatus fc_type_descriptor_result_layout(const FcTypeDescriptor *ok, co
         return FC_TYPE_DESC_INVALID_ARGUMENT;
     }
 }
+
+/*
+{
+  "責務": { "fc_generic_fn_init": "操作列から generic 関数を作る。検査はしない" },
+  "引数": { "fn": "書き込み先", "ops": "本文の操作列（op_count が0なら NULL 可）", "op_count": "操作の数" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。NULL・個数超過は INVALID_ARGUMENT" }],
+  "副作用": { "fn": "成功時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_fn_init(FcGenericFn *fn, const FcOpaqueOp *ops, size_t op_count)
+{
+    size_t i;
+
+    if (fn == NULL || op_count > FC_GENERIC_MAX_OPS || (ops == NULL && op_count != 0)) {
+        return FC_GENERIC_INVALID_ARGUMENT;
+    }
+    memset(fn, 0, sizeof(*fn));
+    for (i = 0; i < op_count; i++) {
+        fn->ops[i] = ops[i];
+    }
+    fn->op_count = op_count;
+    return FC_GENERIC_OK;
+}
+
+/*
+{
+  "責務": { "fc_generic_fn_check": "本文を opaque な T として一度だけ検査する" },
+  "処理": ["検査済みなら走査せず記録した結果を返す", "未検査なら各操作を fc_opaque_op_check に通し、最初の不正で止める", "結果を記録する"],
+  "引数": { "fn": "generic 関数", "bad_index": "失敗した操作の位置の書き込み先（NULL 可）" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。許されない操作は BODY_DENIED、未知は BODY_INVALID、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "fn": "初回だけ state と body_checks を更新する", "bad_index": "失敗時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_fn_check(FcGenericFn *fn, size_t *bad_index)
+{
+    size_t i;
+
+    if (fn == NULL) {
+        return FC_GENERIC_INVALID_ARGUMENT;
+    }
+    if (fn->state == 0) {
+        fn->body_checks++;
+        fn->state = 1;
+        for (i = 0; i < fn->op_count; i++) {
+            FcOpaqueStatus status = fc_opaque_op_check(fn->ops[i]);
+
+            if (status != FC_OPAQUE_ALLOWED) {
+                fn->state = 2;
+                fn->failed_status = status == FC_OPAQUE_DENIED ? FC_GENERIC_BODY_DENIED : FC_GENERIC_BODY_INVALID;
+                fn->failed_index = i;
+                break;
+            }
+        }
+    }
+    /* 検査済み: 記録した結果をそのまま返す（再走査しない） */
+    if (fn->state == 2) {
+        if (bad_index != NULL) {
+            *bad_index = fn->failed_index;
+        }
+        return fn->failed_status;
+    }
+    return FC_GENERIC_OK;
+}
+
+/*
+{
+  "責務": { "fc_generic_fn_instantiate": "検査済みの generic 関数の具体型 instance を作る。本文は再検査も再生成もしない" },
+  "引数": { "fn": "generic 関数", "desc": "具体型の descriptor", "out": "書き込み先" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。未検査・失敗は NOT_CHECKED、不正な descriptor は BAD_DESCRIPTOR、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "fn": "成功時だけ instance_count を増やし、最初だけ body_codegens を1にする", "out": "成功時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_fn_instantiate(FcGenericFn *fn, const FcTypeDescriptor *desc, FcGenericInstance *out)
+{
+    if (fn == NULL || desc == NULL || out == NULL) {
+        return FC_GENERIC_INVALID_ARGUMENT;
+    }
+    if (fn->state != 1) {
+        return FC_GENERIC_NOT_CHECKED;
+    }
+    if (fc_type_descriptor_validate(desc) != FC_TYPE_DESC_OK) {
+        return FC_GENERIC_BAD_DESCRIPTOR;
+    }
+    out->fn = fn;
+    out->desc = *desc;
+    fn->instance_count++;
+    /* 本文の生成は最初の instance で1回だけ。以後は参照を増やすだけ */
+    if (fn->body_codegens == 0) {
+        fn->body_codegens = 1;
+    }
+    return FC_GENERIC_OK;
+}
+
+/*
+{
+  "責務": { "fc_generic_instance_run": "共有した本文を、instance の descriptor 経由で実行する（値の移動と drop）" },
+  "処理": ["descriptor を再検査する", "BORROW は動かさない", "最初の値を渡す操作で src から dst へ move する", "return があれば結果は dst に残す（まだ移していなければ移す）", "return が無ければ値の最終位置を drop する"],
+  "引数": { "inst": "instance", "dst": "結果の置き場（descriptor の size byte）", "src": "入力の値", "free_fn": "drop に渡す解放関数", "returned": "return があれば1、無ければ0の書き込み先" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。descriptor が不正は BAD_DESCRIPTOR、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "dst": "return がある時だけ書く", "returned": "成功時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_instance_run(const FcGenericInstance *inst, void *dst, void *src, FcFreeFn free_fn,
+    int *returned)
+{
+    void *current;
+    int has_return = 0;
+    size_t i;
+
+    if (inst == NULL || inst->fn == NULL || dst == NULL || src == NULL || returned == NULL) {
+        return FC_GENERIC_INVALID_ARGUMENT;
+    }
+    if (inst->fn->state != 1) {
+        return FC_GENERIC_NOT_CHECKED;
+    }
+    if (fc_type_descriptor_validate(&inst->desc) != FC_TYPE_DESC_OK) {
+        return FC_GENERIC_BAD_DESCRIPTOR;
+    }
+    current = src;
+    for (i = 0; i < inst->fn->op_count; i++) {
+        switch (inst->fn->ops[i]) {
+        case FC_OPAQUE_OP_MOVE:
+        case FC_OPAQUE_OP_STORE:
+        case FC_OPAQUE_OP_PASS:
+            /* 値を渡す操作: 最初の1回だけ実体を移す（以後は移動済み） */
+            if (current == src) {
+                (void)fc_type_descriptor_move(&inst->desc, dst, src);
+                current = dst;
+            }
+            break;
+        case FC_OPAQUE_OP_RETURN:
+            has_return = 1;
+            break;
+        default:
+            break;
+        }
+    }
+    if (has_return) {
+        if (current == src) {
+            (void)fc_type_descriptor_move(&inst->desc, dst, src);
+        }
+    } else {
+        /* return が無い値は、関数の終わりで drop する */
+        (void)fc_type_descriptor_drop(&inst->desc, current, free_fn);
+    }
+    *returned = has_return;
+    return FC_GENERIC_OK;
+}

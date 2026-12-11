@@ -1288,4 +1288,112 @@ FcTypeDescStatus fc_type_descriptor_copy(const FcTypeDescriptor *desc, void *dst
 FcTypeDescStatus fc_type_descriptor_result_layout(const FcTypeDescriptor *ok, const FcTypeDescriptor *err,
     FcResultLayout *layout);
 
+/* generic 関数の本文に置ける操作の最大数（固定長。超えたら拒否する） */
+#define FC_GENERIC_MAX_OPS 32
+
+/*
+{
+  "責務": { "FcGenericStatus": "generic 関数の検査・instance 作成・実行の結果を表す" },
+  "値": {
+    "FC_GENERIC_OK": "成功",
+    "FC_GENERIC_INVALID_ARGUMENT": "引数が NULL、または操作列が不正（個数超過・NULL）",
+    "FC_GENERIC_BODY_INVALID": "本文に未知の操作がある",
+    "FC_GENERIC_BODY_DENIED": "本文に opaque な T へは許されない操作がある",
+    "FC_GENERIC_NOT_CHECKED": "本文を未検査、または検査に失敗した関数の instance を作ろうとした",
+    "FC_GENERIC_BAD_DESCRIPTOR": "descriptor が不正（詳細は FcTypeDescStatus）"
+  }
+}
+*/
+typedef enum {
+    FC_GENERIC_OK = 0,
+    FC_GENERIC_INVALID_ARGUMENT,
+    FC_GENERIC_BODY_INVALID,
+    FC_GENERIC_BODY_DENIED,
+    FC_GENERIC_NOT_CHECKED,
+    FC_GENERIC_BAD_DESCRIPTOR
+} FcGenericStatus;
+
+/*
+{
+  "責務": { "FcGenericFn": "opaque な型引数を持つ generic 関数1つの本文と、検査・生成の台帳。本文は一度だけ検査し一度だけ生成する" },
+  "フィールド": {
+    "ops": "本文の操作列（FcOpaqueOp）",
+    "op_count": "操作の数",
+    "state": "検査の記録。0は未検査、1は成功、2は失敗（検査結果は固定され再走査しない）",
+    "failed_status": "失敗の記録（state が2の時の状態）",
+    "failed_index": "失敗した操作の位置",
+    "body_checks": "本文を走査した回数（instance を増やしても1のまま）",
+    "body_codegens": "本文の生成を数えた回数（最初の instance で1になり、以後増えない）",
+    "instance_count": "作成した instance の数"
+  }
+}
+*/
+typedef struct {
+    FcOpaqueOp ops[FC_GENERIC_MAX_OPS];
+    size_t op_count;
+    int state;
+    FcGenericStatus failed_status;
+    size_t failed_index;
+    size_t body_checks;
+    size_t body_codegens;
+    size_t instance_count;
+} FcGenericFn;
+
+/*
+{
+  "責務": { "FcGenericInstance": "generic 関数の具体型への参照。本文は持たず、関数と descriptor だけを持つ（再検査・再生成しない）" },
+  "フィールド": {
+    "fn": "共有する generic 関数",
+    "desc": "具体型の descriptor（検査済みの複製）"
+  }
+}
+*/
+typedef struct {
+    FcGenericFn *fn;
+    FcTypeDescriptor desc;
+} FcGenericInstance;
+
+/*
+{
+  "責務": { "fc_generic_fn_init": "操作列から generic 関数を作る。検査はしない" },
+  "引数": { "fn": "書き込み先", "ops": "本文の操作列（op_count が0なら NULL 可）", "op_count": "操作の数" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。NULL・個数超過は INVALID_ARGUMENT" }],
+  "副作用": { "fn": "成功時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_fn_init(FcGenericFn *fn, const FcOpaqueOp *ops, size_t op_count);
+
+/*
+{
+  "責務": { "fc_generic_fn_check": "本文を opaque な T として一度だけ検査する" },
+  "処理": ["検査済みなら走査せず記録した結果を返す", "未検査なら各操作を fc_opaque_op_check に通し、最初の不正で止める", "結果を記録する"],
+  "引数": { "fn": "generic 関数", "bad_index": "失敗した操作の位置の書き込み先（NULL 可）" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。許されない操作は BODY_DENIED、未知は BODY_INVALID、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "fn": "初回だけ state と body_checks を更新する", "bad_index": "失敗時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_fn_check(FcGenericFn *fn, size_t *bad_index);
+
+/*
+{
+  "責務": { "fc_generic_fn_instantiate": "検査済みの generic 関数の具体型 instance を作る。本文は再検査も再生成もしない" },
+  "引数": { "fn": "generic 関数", "desc": "具体型の descriptor", "out": "書き込み先" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。未検査・失敗は NOT_CHECKED、不正な descriptor は BAD_DESCRIPTOR、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "fn": "成功時だけ instance_count を増やし、最初だけ body_codegens を1にする", "out": "成功時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_fn_instantiate(FcGenericFn *fn, const FcTypeDescriptor *desc, FcGenericInstance *out);
+
+/*
+{
+  "責務": { "fc_generic_instance_run": "共有した本文を、instance の descriptor 経由で実行する（値の移動と drop）" },
+  "処理": ["descriptor を再検査する", "BORROW は動かさない", "最初の値を渡す操作で src から dst へ move する", "return があれば結果は dst に残す（まだ移していなければ移す）", "return が無ければ値の最終位置を drop する"],
+  "引数": { "inst": "instance", "dst": "結果の置き場（descriptor の size byte）", "src": "入力の値", "free_fn": "drop に渡す解放関数", "returned": "return があれば1、無ければ0の書き込み先" },
+  "戻り値": [{ "FcGenericStatus": "成功は OK。descriptor が不正は BAD_DESCRIPTOR、NULL は INVALID_ARGUMENT" }],
+  "副作用": { "dst": "return がある時だけ書く", "returned": "成功時だけ書く" }
+}
+*/
+FcGenericStatus fc_generic_instance_run(const FcGenericInstance *inst, void *dst, void *src, FcFreeFn free_fn,
+    int *returned);
+
 #endif
