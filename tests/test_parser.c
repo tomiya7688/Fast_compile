@@ -703,8 +703,64 @@ static int test_array_syntax(void)
     return 0;
 }
 
+/* 可視性の修飾子と、型の位置の修飾名の構文を確認する */
+static int test_visibility_syntax(void)
+{
+    FcDiagnostic diagnostic;
+    FcAstNode *program = parse_text("public fn a() { }\nprivate const b = 1;\nfn c() { }\npublic struct S { x: int; }", &diagnostic);
+
+    CHECK(program != NULL);
+    CHECK(program->child_count == 4);
+    CHECK(program->children[0]->kind == FC_AST_FUNCTION && program->children[0]->is_public == 1);
+    CHECK(program->children[0]->span.start.column == 8);
+    CHECK(program->children[1]->kind == FC_AST_VAR_DECL && program->children[1]->is_public == 0);
+    CHECK(program->children[2]->is_public == 0);
+    CHECK(program->children[3]->kind == FC_AST_STRUCT && program->children[3]->is_public == 1);
+    fc_ast_free(program);
+
+    program = parse_text("public fn Point.show() { }", &diagnostic);
+    CHECK(program != NULL && program->children[0]->kind == FC_AST_METHOD && program->children[0]->is_public == 1);
+    fc_ast_free(program);
+
+    CHECK(expect_dump("fn f(u: models.user::User) { }",
+        "PROGRAM 1:1-1:31\n"
+        "  FUNCTION 1:1-1:31\n"
+        "    IDENT 1:4-1:5\n"
+        "    PARAM 1:6-1:26\n"
+        "      IDENT 1:6-1:7\n"
+        "      TYPE_REF 1:9-1:26\n"
+        "        QUALIFIED 1:9-1:26\n"
+        "          MODULE_PATH 1:9-1:20\n"
+        "            IDENT 1:9-1:15\n"
+        "            IDENT 1:16-1:20\n"
+        "          IDENT 1:22-1:26\n"
+        "    BLOCK 1:28-1:31\n") == 0);
+    /* `::` を含まない修飾は型として拒否する */
+    CHECK(expect_error("fn f(u: a.b) { }", "型の修飾名は package.file::Type の形です", 1, 9) == 0);
+    return 0;
+}
+
+/* 可視性の修飾子の誤用が拒否されることを確認する */
+static int test_visibility_errors(void)
+{
+    /* 修飾子の後に宣言が無い */
+    CHECK(expect_error("public;", "宣言（fn・const・var・struct・enum）が必要です", 1, 7) == 0);
+    /* 修飾子は2つ重ねられない */
+    CHECK(expect_error("public private fn f() { }", "宣言（fn・const・var・struct・enum）が必要です", 1, 8) == 0);
+    /* import には付けられない */
+    CHECK(expect_error("public import a;", "宣言（fn・const・var・struct・enum）が必要です", 1, 8) == 0);
+    /* 文の中では使えない（予約語） */
+    CHECK(expect_error("fn f() { public const x = 1; }", "文として解釈できません", 1, 10) == 0);
+    /* 型の位置の修飾名は `::` の後に名前が要る */
+    CHECK(expect_error("fn f(u: a.b::) { }", "'::' の後にシンボル名が必要です", 1, 14) == 0);
+    return 0;
+}
+
 int main(void)
 {
+    if (test_visibility_syntax() != 0 || test_visibility_errors() != 0) {
+        return 1;
+    }
     if (test_slice_syntax() != 0) {
         return 1;
     }

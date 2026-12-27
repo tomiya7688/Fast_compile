@@ -190,6 +190,12 @@ static int test_words_and_numbers(void)
     CHECK(expect_kinds("fns constant var_ _x", 20, prefixed, 4) == 0);
     /* 数字で始まる語は整数の後に識別子が続く（小数・接尾辞は未対応） */
     CHECK(expect_kinds("12ab", 4, digits_then_word, 2) == 0);
+    /* 可視性の修飾子は予約語。接頭辞を共有する語は識別子のまま */
+    {
+        const FcTokenKind vis[] = {FC_TOKEN_KW_PUBLIC, FC_TOKEN_KW_PRIVATE, FC_TOKEN_IDENT, FC_TOKEN_IDENT};
+
+        CHECK(expect_kinds("public private publicx priv", 27, vis, 4) == 0);
+    }
     return 0;
 }
 

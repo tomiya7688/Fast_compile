@@ -48,6 +48,7 @@ typedef enum {
     "IMPORT: 子は MODULE_PATH と、省略可能な別名の IDENT の順。範囲は import から `;` まで",
     "MODULE_PATH: 子は IDENT の列（package の段とfile名。左から順）",
     "QUALIFIED: 子は MODULE_PATH と IDENT（シンボル名）の順。`package.file::symbol` の形",
+    "TYPE_REF: 型名。葉ノード。`package.file::Type` の形なら子に QUALIFIED を1つ持ち、範囲は型名全体",
     "MEMBER: 子は左の式と IDENT（メンバー名）の順。値の `.` を表す",
     "CALL: 子は呼び出す式と、引数の式の列",
     "EXPR_STMT: 子は式1つ。式だけの文（`;` で終わる）",
@@ -110,7 +111,8 @@ typedef enum {
     "span": "元のソース内の範囲",
     "children": "子ノードへのポインタ配列。所有する",
     "child_count": "使用中の子の数",
-    "child_capacity": "children の確保済みの要素数"
+    "child_capacity": "children の確保済みの要素数",
+    "is_public": "top-level の宣言に `public` が付いていれば1。`private` と無指定は0。範囲は修飾子を含まない"
   },
   "補足": ["所有規則: 親は子を解放する。fc_ast_add_child に成功した子は親に移り、呼び出し側は解放しない"]
 }
@@ -121,6 +123,7 @@ typedef struct FcAstNode {
     struct FcAstNode **children;
     size_t child_count;
     size_t child_capacity;
+    int is_public;
 } FcAstNode;
 
 /*

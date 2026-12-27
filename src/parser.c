@@ -176,24 +176,61 @@ static FcAstNode *parse_var_decl(Parser *p);
 
 /*
 {
-  "責務": { "parse_type_name": "型名（識別子1つ）を読み、TYPE_REFにする" },
-  "処理": ["識別子を1つ読む", "同じ範囲のTYPE_REFノードを作る"],
+  "責務": { "parse_postfix": "後置の `.` `::` `(` `[` を左から順に読む（前方宣言。parse_type_name が修飾名に使うため、ここで宣言する）" },
+  "引数": { "p": "解析状態", "left": "後置の対象。所有を受け取る" },
+  "戻り値": [{ "FcAstNode *": "後置を結合したノード。失敗時はNULL" }]
+}
+*/
+static FcAstNode *parse_postfix(Parser *p, FcAstNode *left);
+
+/*
+{
+  "責務": { "parse_type_name": "型名（識別子1つ、または `package.file::Type`）を読み、TYPE_REFにする" },
+  "処理": ["識別子を1つ読む", "続きが `.` か `::` なら修飾名として読み、QUALIFIED を子にした TYPE_REF にする", "それ以外は同じ範囲の葉の TYPE_REF を作る"],
   "引数": { "p": "解析状態" },
   "戻り値": [{ "FcAstNode *": "TYPE_REFノード。失敗時はNULL" }],
   "副作用": { "p": "識別子を消費する。失敗時はfailedが1になる" },
-  "エラー": { "型の欠落": "識別子でなければ`型が必要です`" }
+  "エラー": { "型の欠落": "識別子でなければ`型が必要です`", "修飾名の誤り": "`::` を含まない `a.b` などは `型の修飾名は package.file::Type の形です`" }
 }
 */
 static FcAstNode *parse_type_name(Parser *p)
 {
     FcSpan span = p->current.span;
+    FcAstNode *type;
+    FcAstNode *name;
 
     if (p->current.kind != FC_TOKEN_IDENT) {
         set_error(p, p->current.span, "型が必要です");
         return NULL;
     }
     advance(p);
-    return new_node(p, FC_AST_TYPE_REF, span);
+    if (p->current.kind != FC_TOKEN_DOT && p->current.kind != FC_TOKEN_DOUBLE_COLON) {
+        return new_node(p, FC_AST_TYPE_REF, span);
+    }
+    /* 修飾名: 先頭の識別子から後置を読み、QUALIFIED になることを確かめる */
+    name = new_node(p, FC_AST_IDENT, span);
+    if (name == NULL) {
+        return NULL;
+    }
+    name = parse_postfix(p, name);
+    if (name == NULL) {
+        return NULL;
+    }
+    if (name->kind != FC_AST_QUALIFIED) {
+        set_error(p, name->span, "型の修飾名は package.file::Type の形です");
+        fc_ast_free(name);
+        return NULL;
+    }
+    type = new_node(p, FC_AST_TYPE_REF, name->span);
+    if (type == NULL) {
+        fc_ast_free(name);
+        return NULL;
+    }
+    if (add_child(p, type, name) != 0) {
+        fc_ast_free(type);
+        return NULL;
+    }
+    return type;
 }
 
 /*
@@ -2274,8 +2311,19 @@ FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic)
 
     while (p.current.kind != FC_TOKEN_EOF) {
         FcAstNode *item;
+        int is_public = 0;
+        int has_modifier = 0;
 
-        if (p.current.kind == FC_TOKEN_KW_FN) {
+        /* 可視性の修飾子は宣言の直前に1つだけ置ける。範囲には含めない */
+        if (p.current.kind == FC_TOKEN_KW_PUBLIC || p.current.kind == FC_TOKEN_KW_PRIVATE) {
+            is_public = p.current.kind == FC_TOKEN_KW_PUBLIC;
+            has_modifier = 1;
+            advance(&p);
+        }
+        if (has_modifier && p.current.kind == FC_TOKEN_KW_IMPORT) {
+            set_error(&p, p.current.span, "宣言（fn・const・var・struct・enum）が必要です");
+            item = NULL;
+        } else if (p.current.kind == FC_TOKEN_KW_FN) {
             item = parse_function(&p);
         } else if (p.current.kind == FC_TOKEN_KW_STRUCT) {
             item = parse_struct(&p);
@@ -2294,6 +2342,9 @@ FcAstNode *fc_parse(const FcSource *source, FcDiagnostic *diagnostic)
         } else {
             set_error(&p, p.current.span, "宣言（fn・const・var・struct・enum）が必要です");
             item = NULL;
+        }
+        if (item != NULL) {
+            item->is_public = is_public;
         }
         if (add_child(&p, program, item) != 0) {
             fc_ast_free(program);
