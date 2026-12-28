@@ -18,6 +18,12 @@
 } while (0)
 
 /* 一時ファイルを置く先。TMPDIR があればそれを使い、無ければ /tmp */
+/*
+{
+  "責務": { "temp_dir": "テスト用の一時フォルダの場所を返す" },
+  "戻り値": [{ "const char *": "一時フォルダのパス（借用）" }]
+}
+*/
 static const char *temp_dir(void)
 {
     const char *dir = getenv("TMPDIR");
