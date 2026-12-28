@@ -34,3 +34,6 @@
 - opus（`implementer-opus`）: 特に専門的な作業や特に複雑な設計。
 - 使用量を抑える: 実装以外は直接の1〜2回の操作で済むならサブエージェントを起動しない。同じ調査を重ねて頼まない。依頼文は対象と返答の上限を絞る。
 - このプロジェクトの基準: 標準。呼び出し回数の目安 haiku 80 / sonnet 18 / opus 2。通常の実装・レビュー・調査は haiku、複雑な設計や判断は sonnet、特に専門的な作業や特に複雑な設計だけ opus。
+- 割合の上限（強制）: haiku を95%以上、sonnet と opus を合わせて5%以下にする。`.claude/hooks/agent_ratio.py` が Agent 呼び出しごとに判定し、上限を超える haiku 以外は拒否する。実効モデルは model 指定、無ければ `.claude/agents` の定義で決まる。
+- 例外: sonnet と opus は、依頼文の先頭に「[sonnet例外: 理由]」または「[opus例外: 理由]」を書いた時だけ通る。理由は、haiku が同じ作業で2回失敗した事実か、設計判断が必要な事実を具体的に書く。例外は記録され、最終報告で件数を書く。
+- 集計: `python3 .claude/hooks/agent_ratio.py --report`。記録は `.claude/state/agent_usage.jsonl` にあり、git では追跡しない。
