@@ -291,4 +291,18 @@ void fc_reference_list_free(FcReferenceList *list);
 FcScopeStatus fc_scope_check(const FcSource *source, const FcAstNode *program, FcReferenceList *references,
     FcDiagnostic *diagnostic);
 
+/*
+{
+  "責務": { "fc_scope_is_const_decl": "VAR_DECL が const で宣言されたかを、先頭の綴りで調べる。compiled interface の形式で const と var を分けるために使う" },
+  "処理": ["VAR_DECL の範囲の先頭が `const` の綴りかを調べる（is_const_decl と同じ規則）"],
+  "引数": {
+    "source": "ソース",
+    "node": "VAR_DECL ノード"
+  },
+  "戻り値": [{ "int": "const なら1、var なら0" }],
+  "補足": ["既存の検査の処理は変えない。外へ出すための薄い公開関数"]
+}
+*/
+int fc_scope_is_const_decl(const FcSource *source, const FcAstNode *node);
+
 #endif

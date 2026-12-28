@@ -444,6 +444,22 @@ static int is_const_decl(const FcSource *source, const FcAstNode *node)
 
 /*
 {
+  "責務": { "fc_scope_is_const_decl": "VAR_DECL が const で宣言されたかを、先頭の綴りで調べる。compiled interface の形式で const と var を分けるために使う" },
+  "処理": ["is_const_decl に委ねる"],
+  "引数": {
+    "source": "ソース",
+    "node": "VAR_DECL ノード"
+  },
+  "戻り値": [{ "int": "const なら1、var なら0" }]
+}
+*/
+int fc_scope_is_const_decl(const FcSource *source, const FcAstNode *node)
+{
+    return is_const_decl(source, node);
+}
+
+/*
+{
   "責務": { "is_operator_char": "OPERATORノードが指定の1文字の演算子かを調べる" },
   "引数": {
     "source": "ソース",
