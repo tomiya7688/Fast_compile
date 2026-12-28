@@ -46,7 +46,10 @@ build/test_scope: tests/test_scope.c src/scope.c src/scope.h src/types.c src/typ
 build/test_interface: tests/test_interface.c src/interface.c src/interface.h src/interface_io.c src/interface_io.h src/modules.h src/scope.c src/scope.h src/types.c src/types.h src/parser.c src/parser.h src/ast.c src/ast.h src/lexer.c src/lexer.h src/source.c src/source.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_interface.c src/interface.c src/interface_io.c src/scope.c src/types.c src/parser.c src/ast.c src/lexer.c src/source.c $(LDFLAGS) -o $@
 
-test: build/fastc build/test_source build/test_lexer build/test_tokens build/test_ast build/test_parser build/test_scope build/test_types build/test_modules build/test_interface
+build/test_fingerprint: tests/test_fingerprint.c src/fingerprint.c src/fingerprint.h src/interface.c src/interface.h src/scope.c src/scope.h src/types.c src/types.h src/parser.c src/parser.h src/ast.c src/ast.h src/lexer.c src/lexer.h src/source.c src/source.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test_fingerprint.c src/fingerprint.c src/interface.c src/scope.c src/types.c src/parser.c src/ast.c src/lexer.c src/source.c $(LDFLAGS) -o $@
+
+test: build/fastc build/test_source build/test_lexer build/test_tokens build/test_ast build/test_parser build/test_scope build/test_types build/test_modules build/test_interface build/test_fingerprint
 	./build/test_source
 	./build/test_lexer
 	./build/test_tokens
@@ -56,6 +59,7 @@ test: build/fastc build/test_source build/test_lexer build/test_tokens build/tes
 	./build/test_types
 	./build/test_modules
 	./build/test_interface
+	./build/test_fingerprint
 	$(PYTHON) -m unittest discover -s tests -p 'test_cli.py' -v
 
 clean:
